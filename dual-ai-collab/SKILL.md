@@ -1,0 +1,140 @@
+---
+name: dual-ai-collab
+description: 豆包作为主控端，通过本机 CDP 后台通道（不抢焦点、可最小化）驱动 WorkBuddy(9223) 与 Loomy(9222) 两个桌面 AI 智能体协同干活：建工作区、发任务卡、敲门派单、自动护航催办、验收归档、中途改派/作废、双评结果比对、主动进度报告与监控。用户提到「双智能体联动/协作」「让 WorkBuddy/Loomy 干活」「让两个 AI 分别做再比对」「双评」「后台控制其他 AI agent」「派任务给另一个 AI」「继续跑双智能体任务/队列」时使用。仅限本机 Windows，WorkBuddy/Loomy 已安装且可用 CDP 端口。
+---
+
+# 双智能体协同（dab = Doubao Agent Bridge）
+
+用一个纯 Python 标准库工具包，把任务交给本机 WorkBuddy / Loomy，并全程由豆包（你）后台监控、催办、验收、归档。**对话窗口只负责敲门，关键信息一律落盘。**
+
+## 0. 路径与三条硬规则
+
+脚本在本技能目录的 `scripts\` 下（下文记作 `$S`，执行时替换为实际绝对路径）：
+
+```powershell
+$S  = "<本技能目录>\scripts"
+$py = "C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+if (-not (Test-Path $py)) { $py = "python" }
+$ws = "<本次工作区绝对路径>"
+```
+
+1. **先体检再干活**：`& $py -X utf8 "$S\bridge.py" status`（通道掉线会自动带调试端口拉起）；`& $py -X utf8 "$S\dab.py" doctor`。
+2. **准确率优先 + 人机闸门**：工具只调度与验收，不改任何平台数据；改正式文件/删文件前先备份并让用户过目。
+3. **单工作区单任务、单 `run` 进程**：不同工作区报告箱天然隔离；`run` 用 `run.lock` 拒绝并发，结果文件须 UTF-8。
+
+## 1. 标准五步（最常用）
+
+```powershell
+# 1) 建工作区
+& $py -X utf8 "$S\dab.py" init $ws
+
+# 2) 写 brief.md 后派任务卡（--columns/--key/--min-rows 是验收口径）
+& $py -X utf8 "$S\dab.py" send $ws --to workbuddy --title "任务名" --brief brief.md --out out.csv --columns "密号,得分" --key 密号 --min-rows 1
+
+# 3) 把敲门语发进对方窗口（不带 --live 只干跑）
+& $py -X utf8 "$S\dab.py" push $ws TYYYYMMDD-001 --live
+
+# 4) 护航或等待（二选一）
+& $py -X utf8 "$S\dab.py" escort $ws TYYYYMMDD-001 --timeout 1800 --interval 2 --max-nudges 2   # 仅 WorkBuddy
+& $py -X utf8 "$S\dab.py" wait   $ws TYYYYMMDD-001 --timeout 1800 --auto                          # 两者通用
+
+# 5) 看板 / 手动验收归档
+& $py -X utf8 "$S\dab.py" status $ws
+& $py -X utf8 "$S\dab.py" verify  $ws TYYYYMMDD-001
+& $py -X utf8 "$S\dab.py" collect $ws TYYYYMMDD-001
+```
+
+每个 `send` 会打印任务号，并在工作区生成：`tasks\<tid>.md`（任务卡）、`inbox\<agent>\<tid>.md`（派工单）、`outbox\<agent>\`（结果区）、`报告箱\report.jsonl`、`logs\`。
+
+### 按执行方选路径
+
+| 执行方 | 派单后怎么守 | 说明 |
+|---|---|---|
+| **WorkBuddy** | `escort` → 自动验收归档；无产物自动催办；多任务用 `run` | 支持 `newchat` 任务专用会话、结构化 `reply` |
+| **Loomy** | 无 `escort`：`bridge.py watch --ws $ws` 看进度 + `dab.py wait --auto` 验收 | 派单仍用 `push --live` |
+
+**WorkBuddy 串行队列（无人值守，可续跑）**：
+
+```powershell
+& $py -X utf8 "$S\dab.py" run $ws --tasks "T1,T2" --timeout 1800 --stuck-sec 600 --log "$ws\logs\run.log"
+# 被 Ctrl-C 或暂停后：加 --resume 从 pending 续跑；已归档/已作废/blocked 默认跳过
+```
+
+`escort`/`run` 参数另有：`--report-stale-sec 180`（报告停滞只预警不停止）、`--auto-stop`（疑似卡住时停止并催续跑，谨慎用，长思考建议 `--stuck-sec 600` 或 `0`）、`--no-newchat`、`--idle-wait 300`。
+
+## 2. 双评/双盲：给两边各派一张卡，再比对
+
+```powershell
+& $py -X utf8 "$S\dab.py" send $ws --to workbuddy --title "盲评A" --brief brief.md --out a.csv --columns "密号,得分" --key 密号
+& $py -X utf8 "$S\dab.py" send $ws --to loomy    --title "盲评B" --brief brief.md --out b.csv --columns "密号,得分" --key 密号
+& $py -X utf8 "$S\dab.py" compare $ws <tidA> <tidB> --key 密号 --value 得分 --threshold 2
+```
+
+`compare` 输出到 `shared\对比_<甲>_<乙>\`（`分歧清单.csv` + `比对报告.md`）；有达阈值分歧返回码 4。**分歧由用户终裁，不要自行改分。**
+
+## 3. 中途改目标 / 作废
+
+```powershell
+# 作废旧任务 → 用新 brief 建新任务卡 → 中断对方当前生成 → 推送新派工单（一步到位）
+& $py -X utf8 "$S\dab.py" revise $ws <tid> --brief 新说明.md --reason "变更原因" --stop --live
+# 只作废
+& $py -X utf8 "$S\dab.py" abort $ws <tid> --reason "作废原因"
+```
+
+也可直接用 bridge：`bridge.py stop <agent>` 中断当前生成；`bridge.py interrupt <agent> "新消息"` 先停再发。
+
+## 4. 主动报告与监控（执行方干活中也能汇报）
+
+- 执行方首选写本工作区报告箱 `$ws\报告箱\report.jsonl`（追加一行 JSON）：
+  `{"agent":"workbuddy","task":"T…","pct":60,"stage":"write","text":"一句话进展"}`
+- 或命令行（推荐）：`& $py -X utf8 "$S\bridge.py" report workbuddy "写结果" --task <tid> --pct 60 --stage write --ws $ws`
+- 豆包看进度：`& $py -X utf8 "$S\bridge.py" watch --ws $ws`（可多个 `--ws` 或 `--root <父目录>`；不带参数=旧全局箱）；`& $py -X utf8 "$S\bridge.py" reports 20 --ws $ws`。
+- **HTTP 仅可选且有前提**：`serve --port 18765 --ws $ws`（或 `--root`）先接管，未接管带 ws 上报返回 403 → 不要重试，改用命令行/文件。`serve` 只绑 127.0.0.1。
+- **报告只是进度，不是验收依据**；验收只认 `DONE.json` + 结果文件。`stage` 取 `read|parse|write|verify`。
+
+## 5. 返回码（判断卡在哪）
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 / 验收归档完成 |
+| 1 | 验收不过、参数错、`run` 并发锁被占 |
+| 2 | 等待/护航超时、窗口没找到 |
+| 3 | 超截止、`push` 对方正忙拒发（确要硬发加 `--force`） |
+| 4 | 达阈值分歧、escort 催办次数用完 |
+| 5 | 对方 DONE 报 `blocked`（已阻塞待人工；不催办，直接升级） |
+| 6 | `run` 中任务被作废/未归档（不计完成，队列暂停） |
+| 8 | `push` 查对方忙闲失败（CDP 异常），拒发 |
+| 130 | `run` 被 Ctrl-C 中断（已记 pending，可 `--resume`） |
+
+## 6. 故障与降级
+
+- 通道不在线：`bridge.py status` → 自动拉起；`bridge.py ping both` 体检；常驻用 `bridge.py guard --watch`。
+- 对方回复了但没产物：`escort` 会自动催办（写明结果文件与 DONE 绝对路径）；催完仍无 → rc=4 人工介入。
+- 退回后必须**重写 DONE** 才会被重新验收（防死循环）。
+- `--live` 遇忙拒发（rc=3）别硬塞；等对方空闲或换新会话（`bridge.py newchat workbuddy`）。
+- 验收口径按用户实际要求设 `--columns/--key/--min-rows`，不要默认宽容。
+- 改工具包自身前：先备份到独立目录，改完跑一键回归。
+
+## 7. 自检与回归
+
+```powershell
+pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 8 个套件（全绿退出码 0）
+pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
+```
+
+在真实智能体上跑前，可先用 `tests\run_demo.py` 模拟跑通全流程（不碰真实软件）。
+
+## 8. 换电脑迁移
+
+**只喂 SKILL.md 不够**：必须带上整个 `dual-agent-collab\` 文件夹（脚本、测试、参考手册都在里面），然后在新电脑：
+
+1. 把整个文件夹放进新电脑用户技能目录的 `workspace\.user_skills\` 下（新会话会自动发现该技能）。
+2. 装 Python 3.9+（纯标准库，无需 pip 安装任何包）。
+3. 装好并登录 WorkBuddy、Loomy（首次可能要手动打开一次）。非默认安装路径时，设环境变量 `DAB_WORKBUDDY_EXE`、`DAB_LOOMY_EXE` 指向各自 exe；脚本也会自动找常见安装路径。
+4. 自检：`pwsh -NoProfile -File "$S\run_all_tests.ps1"` → `bridge.py status` → `dab.py doctor`。
+5. 先用一个小任务冒烟（3 行 CSV），走通再派正式任务。
+
+## 9. 参考
+
+- 需要完整命令表、任务卡/DONE 字段、报告口细节、踩坑记录：读 `references\操作手册.md`。
+- 不需要向用户复述内部路径与返回码细节，直接用中文简报结果和需要用户拍板的分歧。

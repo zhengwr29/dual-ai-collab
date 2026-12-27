@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+示例_双评/
+报告箱/
+guard.log
+*.bak
