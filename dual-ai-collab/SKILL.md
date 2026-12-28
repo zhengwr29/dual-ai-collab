@@ -118,11 +118,29 @@ $ws = "<本次工作区绝对路径>"
 ## 7. 自检与回归
 
 ```powershell
-pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 8 个套件（全绿退出码 0）
+pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 9 个套件（全绿退出码 0）
 pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
 ```
 
 在真实智能体上跑前，可先用 `tests\run_demo.py` 模拟跑通全流程（不碰真实软件）。
+
+## 7.5 联合协作防停工（重要）
+
+**铁律：发出派单/送审请求后，不能只回一句“等它回传”就结束回合**——那等于停工，对方写完文件也不会有人接着干。必须在本回合内用**阻塞式等待**等到落盘产物：
+
+```powershell
+# 等到审核意见/结果文件出现且稳定（推荐：--newer-than 防止拿上一轮旧文件误判）
+& $py -X utf8 "$S\wait_file.py" "<产出文件绝对路径>" --newer-than "<审核单/派工单绝对路径>" --min-size 200 --timeout 1200 --interval 5
+# 或：要求文件必须包含某段关键文字（如“结论”）
+& $py -X utf8 "$S\wait_file.py" "<产出文件>" --newer-than-now --expect "结论" --timeout 1800
+```
+
+- 返回码：0=文件合格；2=超时（必须把当前状态、对方忙闲、缺什么文件写清楚再交回用户，不能静默停）；1=基准文件不存在。
+- 等待对象优先用**任务卡指定的绝对路径**，且放在项目工作区内（不要散落到 `F:\` 等外部盘，避免双方找错文件）；派单时就把输出路径、完成信号（DONE/审核意见文件）写死。
+- 对方发来的“后台通知/过程消息”不算完成；只认约定文件落盘（或 `dab.py verify` 通过）。
+- 等待期间每 30 秒有 `[wait_file] 等待…` 心跳；长任务可把 `--timeout` 调大（如 1800），超时前不要重复向对方发“？”或催办。
+- 已经把任务交给 `dab.py escort/run` 或 `wait --auto` 的，直接用它们等；其它人工送审（如 WorkBuddy 审核意见、豆包接手返修）统一用 `wait_file.py`。
+- 每轮把“已发→等待中→已收→下一步”写入 `进度.md`，便于用户和下一班次接手。
 
 ## 8. 换电脑迁移
 

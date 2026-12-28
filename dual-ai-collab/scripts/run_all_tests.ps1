@@ -26,7 +26,7 @@ $suites = if ($Quick) {
     @("test_gate3.py")
 } else {
     @("test_v4_1_offline.py", "test_v4_offline.py", "test_v3_offline.py", "test_revise_offline.py",
-      "test_bridge_v2.py", "test_edge.py", "test_gate3.py", "run_demo.py")
+      "test_bridge_v2.py", "test_edge.py", "test_gate3.py", "test_wait_file.py", "run_demo.py")
 }
 Write-Host "== [2/2] 测试套件（$($suites.Count) 个） ==" -ForegroundColor Cyan
 $failed = 0
