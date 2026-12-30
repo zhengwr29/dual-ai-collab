@@ -1,11 +1,13 @@
 ---
 name: dual-ai-collab
-description: 豆包作为主控端，通过本机 CDP 后台通道（不抢焦点、可最小化）驱动 WorkBuddy(9223) 与 Loomy(9222) 两个桌面 AI 智能体协同干活：建工作区、发任务卡、敲门派单、自动护航催办、验收归档、中途改派/作废、双评结果比对、主动进度报告与监控。用户提到「双智能体联动/协作」「让 WorkBuddy/Loomy 干活」「让两个 AI 分别做再比对」「双评」「后台控制其他 AI agent」「派任务给另一个 AI」「继续跑双智能体任务/队列」时使用。仅限本机 Windows，WorkBuddy/Loomy 已安装且可用 CDP 端口。
+description: 豆包作为主控端，通过本机 CDP 后台通道（不抢焦点、可最小化）驱动 WorkBuddy(9223) 桌面 AI 智能体干活：建工作区、发任务卡、敲门派单、自动护航催办、验收归档、中途改派/作废、两轮结果比对、主动进度报告与监控。用户提到「双智能体联动/协作」「让 WorkBuddy 干活」「多轮做再比对」「双评」「后台控制其他 AI agent」「派任务给另一个 AI」「继续跑任务/队列」时使用。仅限本机 Windows，WorkBuddy 已安装且可用 CDP 端口。2026-12-30 起已剔除 Loomy 支持，只对接 WorkBuddy。
 ---
 
-# 双智能体协同（dab = Doubao Agent Bridge）
+# 双智能体协同（dab v5.0 = Doubao Agent Bridge）
 
-用一个纯 Python 标准库工具包，把任务交给本机 WorkBuddy / Loomy，并全程由豆包（你）后台监控、催办、验收、归档。**对话窗口只负责敲门，关键信息一律落盘。**
+> 版本：**v5.0（2026-12-30）**。相对 v4.10 的主要变化：① 彻底剔除 Loomy，只对接 WorkBuddy；② 适配 WorkBuddy **5.14.2** 调试端口机制（自动拉起注入 `NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223`）；③ 修复 `wb_chat.py` 在 5.14.2 下当前会话 `★` 漏判、`doctor` 误报、目录联接点（junction）下 HTTP 报告口误判 403；④ 回归扩至 12 套件并经 WorkBuddy 5.14.2 真机全流程联测通过。
+
+用一个纯 Python 标准库工具包，把任务交给本机 WorkBuddy，并全程由豆包（你）后台监控、催办、验收、归档。**对话窗口只负责敲门，关键信息一律落盘。** 已剔除 Loomy：所有 `--to` / `bridge.py` 的 agent 参数只接受 `workbuddy`，传 `loomy` 会被明确拒绝。
 
 ## 0. 路径与三条硬规则
 
@@ -36,7 +38,7 @@ $ws = "<本次工作区绝对路径>"
 
 # 4) 护航或等待（二选一）
 & $py -X utf8 "$S\dab.py" escort $ws TYYYYMMDD-001 --timeout 1800 --interval 2 --max-nudges 2   # 仅 WorkBuddy
-& $py -X utf8 "$S\dab.py" wait   $ws TYYYYMMDD-001 --timeout 1800 --auto                          # 两者通用
+& $py -X utf8 "$S\dab.py" wait   $ws TYYYYMMDD-001 --timeout 1800 --auto                          # WorkBuddy 通用等待
 
 # 5) 看板 / 手动验收归档
 & $py -X utf8 "$S\dab.py" status $ws
@@ -46,12 +48,11 @@ $ws = "<本次工作区绝对路径>"
 
 每个 `send` 会打印任务号，并在工作区生成：`tasks\<tid>.md`（任务卡）、`inbox\<agent>\<tid>.md`（派工单）、`outbox\<agent>\`（结果区）、`报告箱\report.jsonl`、`logs\`。
 
-### 按执行方选路径
+### 执行方与守候方式（仅 WorkBuddy）
 
 | 执行方 | 派单后怎么守 | 说明 |
 |---|---|---|
-| **WorkBuddy** | `escort` → 自动验收归档；无产物自动催办；多任务用 `run` | 支持 `newchat` 任务专用会话、结构化 `reply` |
-| **Loomy** | 无 `escort`：`bridge.py watch --ws $ws` 看进度 + `dab.py wait --auto` 验收 | 派单仍用 `push --live` |
+| **WorkBuddy** | `escort` → 自动验收归档；无产物自动催办；多任务用 `run` | 支持 `newchat` 任务专用会话、结构化 `reply`、`wait --auto` 通用等待 |
 
 **WorkBuddy 串行队列（无人值守，可续跑）**：
 
@@ -62,11 +63,11 @@ $ws = "<本次工作区绝对路径>"
 
 `escort`/`run` 参数另有：`--report-stale-sec 180`（报告停滞只预警不停止）、`--auto-stop`（疑似卡住时停止并催续跑，谨慎用，长思考建议 `--stuck-sec 600` 或 `0`）、`--no-newchat`、`--idle-wait 300`。
 
-## 2. 双评/双盲：给两边各派一张卡，再比对
+## 2. 两轮独立评分再比对（均派给 WorkBuddy）
 
 ```powershell
 & $py -X utf8 "$S\dab.py" send $ws --to workbuddy --title "盲评A" --brief brief.md --out a.csv --columns "密号,得分" --key 密号
-& $py -X utf8 "$S\dab.py" send $ws --to loomy    --title "盲评B" --brief brief.md --out b.csv --columns "密号,得分" --key 密号
+& $py -X utf8 "$S\dab.py" send $ws --to workbuddy --title "盲评B" --brief brief_b.md --out b.csv --columns "密号,得分" --key 密号
 & $py -X utf8 "$S\dab.py" compare $ws <tidA> <tidB> --key 密号 --value 得分 --threshold 2
 ```
 
@@ -108,7 +109,7 @@ $ws = "<本次工作区绝对路径>"
 
 ## 6. 故障与降级
 
-- 通道不在线：`bridge.py status` → 自动拉起；`bridge.py ping both` 体检；常驻用 `bridge.py guard --watch`。
+- 通道不在线：`bridge.py status` → 自动拉起（`_launch_env` 自动注入 `NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223` 以兼容 WorkBuddy 5.14.2；拉起失败会进冷却，不再反复杀进程）；`bridge.py ping` 体检；常驻用 `bridge.py guard --watch`。`DAB_WORKBUDDY_EXE` 可指定非默认路径的 exe。
 - 对方回复了但没产物：`escort` 会自动催办（写明结果文件与 DONE 绝对路径）；催完仍无 → rc=4 人工介入。
 - 退回后必须**重写 DONE** 才会被重新验收（防死循环）。
 - `--live` 遇忙拒发（rc=3）别硬塞；等对方空闲或换新会话（`bridge.py newchat workbuddy`）。
@@ -118,7 +119,7 @@ $ws = "<本次工作区绝对路径>"
 ## 7. 自检与回归
 
 ```powershell
-pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 11 个套件（全绿退出码 0）
+pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 12 个套件（全绿退出码 0）
 pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
 ```
 
@@ -144,7 +145,7 @@ pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
 
 ### 7.6 对方文件名会漂移：盯目录而不是猜死文件名（watch_reply.py）
 
-`wait_file.py` 等的是任务卡写死的确定路径；若 WorkBuddy/Loomy 常自行改名（约定 `WB_审核.md`，实际写成“给豆包的回复.txt”），改用目录轮询：
+`wait_file.py` 等的是任务卡写死的确定路径；若 WorkBuddy 常自行改名（约定 `WB_审核.md`，实际写成“给豆包的回复.txt”），改用目录轮询：
 
 ```powershell
 & $py -X utf8 "$S\watch_reply.py" "<回复目录>" --newer "<派工单绝对路径>" --keyword "审核|结论" --min-size 200 --timeout 1200 --interval 5
@@ -170,11 +171,11 @@ WorkBuddy 是单页 SPA，9223 只对应“当前打开的会话”；另一个�
 
 ## 8. 换电脑迁移
 
-**只喂 SKILL.md 不够**：必须带上整个 `dual-agent-collab\` 文件夹（脚本、测试、参考手册都在里面），然后在新电脑：
+**只喂 SKILL.md 不够**：必须带上整个 `dual-ai-collab\` 文件夹（脚本、测试、参考手册都在里面；GitHub 仓库 `zhengwr99/dual-ai-collab` 内的同名子目录就是完整技能包），然后在新电脑：
 
 1. 把整个文件夹放进新电脑用户技能目录的 `workspace\.user_skills\` 下（新会话会自动发现该技能）。
 2. 装 Python 3.9+（纯标准库，无需 pip 安装任何包）。
-3. 装好并登录 WorkBuddy、Loomy（首次可能要手动打开一次）。非默认安装路径时，设环境变量 `DAB_WORKBUDDY_EXE`、`DAB_LOOMY_EXE` 指向各自 exe；脚本也会自动找常见安装路径。
+3. 装好并登录 WorkBuddy（首次可能要手动打开一次；支持 5.14.2 及以上版本，自动拉起已内置所需环境变量）。非默认安装路径时，设环境变量 `DAB_WORKBUDDY_EXE` 指向 exe；脚本也会自动找常见安装路径。（已剔除 Loomy，无需安装 Loomy，也不再读取 `DAB_LOOMY_EXE`。）
 4. 自检：`pwsh -NoProfile -File "$S\run_all_tests.ps1"` → `bridge.py status` → `dab.py doctor`。
 5. 先用一个小任务冒烟（3 行 CSV），走通再派正式任务。
 
