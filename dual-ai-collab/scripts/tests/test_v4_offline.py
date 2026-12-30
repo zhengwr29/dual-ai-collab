@@ -8,7 +8,7 @@
   E. escort 实时进度播报（[进度] pct=…）；已有的老报告只报条数
   F. 卡住检测告警；--auto-stop 停手 + 发【续跑】 → 对方续跑交卷 → 验收归档
   G. collect 生成 验收摘要.md（产物 sha256 + 进度报告轨迹）
-  H. run 串行队列：2 个 WB 任务自动跑完（每任务 newchat→push→escort）、Loomy 任务跳过、日志落盘
+  H. run 串行队列：2 个 WB 任务自动跑完（每任务 newchat→push→escort）、历史 Loomy 任务跳过、日志落盘
   I. run 遇 blocked 暂停：不跑后续任务
 跑法：python -X utf8 tests\\test_v4_offline.py
 """
@@ -355,7 +355,13 @@ def main():
         run("init", wsH)
         tidH1, _, _ = new_task(wsH, tmp, "队列1")
         tidH2, _, _ = new_task(wsH, tmp, "队列2")
-        tidHL, _, _ = new_task(wsH, tmp, "Loomy任务", agent="loomy")
+        # 兼容旧工作区：手工塞一条历史遗留的 loomy 任务（现已剔除 Loomy），run 应跳过它、不去碰
+        st_init = json.loads((wsH / "state.json").read_text(encoding="utf-8"))
+        tidHL = "T20261230-900"
+        tpl = dict(st_init["tasks"][tidH2])
+        tpl.update({"id": tidHL, "to": "loomy", "status": "dispatched", "title": "历史Loomy任务"})
+        st_init["tasks"][tidHL] = tpl
+        (wsH / "state.json").write_text(json.dumps(st_init, ensure_ascii=False, indent=2), encoding="utf-8")
         sentH = []
         newchatH = []
         q = {"cur": "init0", "pending": [], "n": 0}
@@ -402,7 +408,7 @@ def main():
         check("H 两个 WB 任务都跑到 collected，rc=0",
               rcH == 0 and stH["tasks"][tidH1]["status"] == "collected" and stH["tasks"][tidH2]["status"] == "collected", oH[-800:])
         check("H 每个 WB 任务前都新建了会话（2 次）", newchatH == ["workbuddy", "workbuddy"], str(newchatH))
-        check("H Loomy 任务被跳过（未动）", stH["tasks"][tidHL]["status"] == "dispatched" and "跳过 " + tidHL in oH, oH[:400])
+        check("H 历史 Loomy 任务被跳过（未动）", stH["tasks"][tidHL]["status"] == "dispatched" and "跳过 " + tidHL in oH, oH[:600])
         check("H 日志落盘且含队列开始/结束行",
               logH.exists() and "队列开始" in logH.read_text(encoding="utf-8") and "完成 2/2" in logH.read_text(encoding="utf-8"))
         check("H 归档摘要在两个任务里都生成了",

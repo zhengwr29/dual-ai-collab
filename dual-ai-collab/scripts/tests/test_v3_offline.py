@@ -89,7 +89,9 @@ def main():
         check("_obs_sig：WorkBuddy 正文变长 → 签名变化", bridge._obs_sig("workbuddy", s1) != bridge._obs_sig("workbuddy", s3))
         s5 = {"busy": False, "tail": "aaa", "last": {"id": "y", "status": "complete", "title": "已完成 3s", "text": "abc"}}
         check("_obs_sig：WorkBuddy 换 id 签名必变", bridge._obs_sig("workbuddy", s1) != bridge._obs_sig("workbuddy", s5))
-        check("_obs_sig：Loomy 仍用 (busy, tail)", bridge._obs_sig("loomy", {"busy": False, "tail": "a"}) != bridge._obs_sig("loomy", {"busy": False, "tail": "b"}))
+        check("已剔除 Loomy：bridge 只保留 workbuddy 通道（9223），无 loomy 端口/进程名",
+              bridge.AGENTS == ("workbuddy",) and bridge.PORTS == {"workbuddy": 9223}
+              and "loomy" not in bridge.KILL_PREFIX and "loomy" not in bridge.EXES)
         check("_wb_last_id 取 last.id / 空状态返回空串",
               bridge._wb_last_id(s1) == "x" and bridge._wb_last_id({"busy": False, "last": None}) == "")
         brief = bridge._brief_last({"id": "i", "status": "complete", "title": "已完成 5s", "text": "字" * 3000, "time": "17:00"})
@@ -118,7 +120,7 @@ def main():
         rep_file = ws_rep / "报告箱" / "report.jsonl"
         rep_file.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
             {"agent": "workbuddy", "task": "T20261227-901", "pct": 0, "text": "开工"},
-            {"agent": "loomy", "task": "T-other", "pct": 50, "text": "别的任务"},
+            {"agent": "workbuddy", "task": "T-other", "pct": 50, "text": "别的任务"},
             {"agent": "workbuddy", "task": "T20261227-901", "pct": 100, "text": "完成"},
         ]) + "\n", encoding="utf-8")
         reps = dab._task_reports(ws_rep, "T20261227-901")
@@ -228,14 +230,15 @@ def main():
         check("D2 催办 2 次后仍无 DONE → rc=4 且只发了 2 条催办",
               rc2 == 4 and len(sent2) == 2 and all("【催办】" in s for s in sent2) and "催办次数已用完" in o, o + f" rc={rc2} n={len(sent2)}")
 
-        # D3 非 WorkBuddy → rc=1
+        # D3 已剔除 Loomy → send --to loomy 直接拒绝 rc=1
         ws3 = tmp / "ws_escort3"
         run("init", ws3)
-        tid3, rc, out = new_task(ws3, tmp, "Loomy不护航", agent="loomy")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc3 = dab.cmd_escort(argparse.Namespace(ws=str(ws3), tid=tid3, timeout=5, interval=0.01, max_nudges=1))
-        check("D3 Loomy 任务 escort 明确拒绝 rc=1", rc3 == 1 and "只支持 WorkBuddy" in buf.getvalue(), buf.getvalue())
+        bp3 = tmp / "brief_loomy拒绝.md"
+        bp3.write_text("x", encoding="utf-8")
+        rc3, out3 = run("send", ws3, "--to", "loomy", "--title", "Loomy已剔除", "--brief", bp3)
+        st3 = json.loads((ws3 / "state.json").read_text(encoding="utf-8"))
+        check("D3 send --to loomy 明确拒绝 rc=1 且不建任务",
+              rc3 == 1 and "只能是 workbuddy" in out3 and not st3["tasks"], out3)
 
         # D4 作废任务 → rc=0 直接退出
         ws4 = tmp / "ws_escort4"
