@@ -17,7 +17,7 @@ $env:PYTHONPYCACHEPREFIX = Join-Path $env:TEMP "dab_pycache"
 Set-Location -LiteralPath $Root
 
 Write-Host "== [1/2] py_compile ==" -ForegroundColor Cyan
-& $Python -X utf8 -m py_compile dab.py bridge.py
+& $Python -X utf8 -m py_compile dab.py bridge.py wb_chat.py wait_file.py watch_reply.py
 $compileRc = $LASTEXITCODE
 if ($compileRc -eq 0) { Write-Host "  [OK] py_compile" -ForegroundColor Green }
 else { Write-Host "  [FAIL] py_compile rc=$compileRc" -ForegroundColor Red }
@@ -26,7 +26,8 @@ $suites = if ($Quick) {
     @("test_gate3.py")
 } else {
     @("test_v4_1_offline.py", "test_v4_offline.py", "test_v3_offline.py", "test_revise_offline.py",
-      "test_bridge_v2.py", "test_edge.py", "test_gate3.py", "test_wait_file.py", "run_demo.py")
+      "test_bridge_v2.py", "test_edge.py", "test_gate3.py", "test_wait_file.py",
+      "test_watch_reply.py", "test_wb_chat_offline.py", "run_demo.py")
 }
 Write-Host "== [2/2] 测试套件（$($suites.Count) 个） ==" -ForegroundColor Cyan
 $failed = 0
