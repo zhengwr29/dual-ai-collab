@@ -3,8 +3,9 @@
 """
 dab.py —— 双智能体协同调度器（Doubao Agent Bridge）
 
-定位：豆包（中枢）用一套「文件信箱 + 状态机 + 验收闸门」驱动 WorkBuddy / Loomy 等桌面
+定位：豆包（中枢）用一套「文件信箱 + 状态机 + 验收闸门」驱动 WorkBuddy 桌面
 智能体干活；对话窗口只负责“敲门”，关键信息一律落盘。
+说明：2026-12-30 起已剔除 Loomy，只对接 WorkBuddy 一个执行方。
 
 典型用法：
   python dab.py init  D:\\协作\\评卷
@@ -21,7 +22,6 @@ dab.py —— 双智能体协同调度器（Doubao Agent Bridge）
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
 import csv
 import hashlib
@@ -30,16 +30,14 @@ import json
 import os
 import re
 import shutil
-import socket
-import struct
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TZ = timezone(timedelta(hours=8))
-AGENT_LABEL = {"workbuddy": "WorkBuddy", "loomy": "Loomy"}
-DEFAULT_AGENTS = ["workbuddy", "loomy"]
+AGENT_LABEL = {"workbuddy": "WorkBuddy"}
+DEFAULT_AGENTS = ["workbuddy"]
 # v2 主动报告口：全局报告箱（bridge.py watch 默认监听它）；v4 起任务卡改用「工作区专用报告箱」防串台
 REPORT_FILE = Path(__file__).resolve().parent / "报告箱" / "report.jsonl"
 REPORT_PORT = 18765
@@ -343,7 +341,7 @@ def cmd_send(a) -> int:
     st = load_state(ws)
     agent = a.to.strip().lower()
     if agent not in DEFAULT_AGENTS:
-        raise DabError(f"--to 只能是 {' / '.join(DEFAULT_AGENTS)}，收到 {a.to!r}")
+        raise DabError(f"--to 只能是 {' / '.join(DEFAULT_AGENTS)}，收到 {a.to!r}（Loomy 支持已剔除）")
     if a.brief == "-":
         brief = sys.stdin.read()
     else:
@@ -479,106 +477,7 @@ def _find_windows(keyword: str) -> list[dict]:
     return hits
 
 
-# ---- 纯标准库迷你 WebSocket 客户端（用于 Loomy 的 CDP 9222 通道）
-class _WS:
-    def __init__(self, host: str, port: int, path: str, timeout: float = 8.0):
-        self.s = socket.create_connection((host, port), timeout=timeout)
-        self.s.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
-               f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
-        self.s.sendall(req.encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self.s.recv(4096)
-            if not chunk:
-                raise ConnectionError("WS 握手失败")
-            buf += chunk
-        head, rest = buf.split(b"\r\n\r\n", 1)
-        if b"101" not in head.split(b"\r\n")[0]:
-            raise ConnectionError("WS 握手失败: " + head.split(b"\r\n")[0].decode(errors="ignore"))
-        self.buf = rest
-
-    def _frame(self, payload: bytes, opcode: int = 1) -> None:
-        mask = os.urandom(4)
-        n = len(payload)
-        hdr = bytearray([0x80 | opcode])
-        if n < 126:
-            hdr.append(0x80 | n)
-        elif n < 65536:
-            hdr.append(0x80 | 126)
-            hdr += struct.pack(">H", n)
-        else:
-            hdr.append(0x80 | 127)
-            hdr += struct.pack(">Q", n)
-        hdr += mask
-        self.s.sendall(bytes(hdr) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
-    def _recv_n(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.s.recv(65536)
-            if not chunk:
-                raise ConnectionError("WS 对端关闭")
-            self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def recv_text(self) -> str:
-        data = b""
-        while True:
-            b0, b1 = self._recv_n(2)
-            fin, opcode = b0 & 0x80, b0 & 0x0F
-            ln = b1 & 0x7F
-            masked = b1 & 0x80
-            if ln == 126:
-                ln = struct.unpack(">H", self._recv_n(2))[0]
-            elif ln == 127:
-                ln = struct.unpack(">Q", self._recv_n(8))[0]
-            mk = self._recv_n(4) if masked else None
-            payload = self._recv_n(ln)
-            if mk:
-                payload = bytes(b ^ mk[i % 4] for i, b in enumerate(payload))
-            if opcode == 9:      # ping → pong
-                self._frame(payload, 10)
-                continue
-            if opcode == 8:
-                raise ConnectionError("WS 被关闭")
-            data += payload
-            if fin:
-                return data.decode("utf-8", errors="replace")
-
-    def send_text(self, text: str) -> None:
-        self._frame(text.encode("utf-8"), 1)
-
-    def close(self) -> None:
-        try:
-            self.s.close()
-        except Exception:
-            pass
-
-
-def _cdp_eval(ws_url: str, js: str, timeout: float = 8.0) -> str:
-    m = re.match(r"ws://([^:/]+):(\d+)(/.*)$", ws_url)
-    if not m:
-        raise DabError(f"无法解析 CDP 地址：{ws_url}")
-    w = _WS(m.group(1), int(m.group(2)), m.group(3), timeout)
-    try:
-        w.send_text(json.dumps({"id": 1, "method": "Runtime.evaluate",
-                                "params": {"expression": js, "returnByValue": True, "awaitPromise": False}}))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            msg = json.loads(w.recv_text())
-            if msg.get("id") == 1:
-                r = msg.get("result", {}).get("result", {})
-                if "value" in r:
-                    return str(r["value"])
-                return json.dumps(msg.get("result", {}), ensure_ascii=False)
-        raise TimeoutError("CDP evaluate 超时")
-    finally:
-        w.close()
-
-
-def _cdp_targets(port: int = 9222) -> list[dict]:
+def _cdp_targets(port: int = 9223) -> list[dict]:
     try:
         import requests
     except Exception:
@@ -588,49 +487,6 @@ def _cdp_targets(port: int = 9222) -> list[dict]:
         return r.json() if r.ok else []
     except Exception:
         return []
-
-
-def _cdp_push(text: str, prefer: str = "", port: int = 9222) -> tuple[bool, str]:
-    targets = [t for t in _cdp_targets(port) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-    if not targets:
-        return False, f"CDP 端口 {port} 不可达或无页面（Loomy 未开或未带调试端口）"
-    t = targets[0]
-    for tt in targets:
-        if prefer and prefer.lower() in (str(tt.get("title", "")) + str(tt.get("url", ""))).lower():
-            t = tt
-            break
-    ws_url = t["webSocketDebuggerUrl"]
-    js_set = """
-(() => {
-  const ta = document.querySelector('textarea');
-  if (!ta) return 'NO_TA';
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-  setter.call(ta, __MSG__);
-  ta.dispatchEvent(new Event('input', {bubbles: true}));
-  ta.focus();
-  return 'SET len=' + ta.value.length;
-})()
-""".replace("__MSG__", json.dumps(text, ensure_ascii=False))
-    r1 = _cdp_eval(ws_url, js_set)
-    if not r1.startswith("SET"):
-        return False, f"CDP 写入输入框失败：{r1}"
-    js_send = """
-(() => {
-  const btn = [...document.querySelectorAll('button')].find(b => {
-    const n = (b.getAttribute('aria-label') || b.title || b.innerText || '').trim();
-    return n === '发送' || n === 'Send' || n === '提交';
-  });
-  if (!btn) return 'NO_BTN';
-  btn.click();
-  return 'SEND_CLICKED';
-})()
-"""
-    r2 = _cdp_eval(ws_url, js_send)
-    if r2 != "SEND_CLICKED":
-        return False, f"找发送按钮失败：{r2}（文字已填入输入框，可手动点发送）"
-    time.sleep(0.8)
-    left = _cdp_eval(ws_url, "(document.querySelector('textarea')||{value:''}).value.length")
-    return True, f"CDP 已发送（标题：{t.get('title', '')}；输入框残留 {left} 字）"
 
 
 def _set_clipboard_text(text: str) -> None:
@@ -720,7 +576,7 @@ def cmd_push(a) -> int:
             print("   " + line)
         print("  —— 以上 ——")
 
-    # 后台通道：bridge.py（CDP 9223 WorkBuddy / 9222 Loomy）
+    # 后台通道：bridge.py（CDP 9223 WorkBuddy）
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import bridge  # type: ignore
@@ -2321,7 +2177,7 @@ def _acquire_run_lock(ws: Path):
 def cmd_run(a) -> int:
     """v4.5（P-4）：进入队列前先抢 logs/run.lock（含 pid/started_at，过期锁自动回收）防同 ws 并发 run；
     捕获 Ctrl-C（KeyboardInterrupt）→ 把 queue_state.json 写成 rc=130 / paused_at=当前任务 /
-    pause_reason="用户中断（Ctrl-C）" 后返回 130（--resume 可续跑；DONE 已写的任务不再 newchat/push）。"""
+    pause_reason=\"用户中断（Ctrl-C）\" 后返回 130（--resume 可续跑；DONE 已写的任务不再 newchat/push）。"""
     ws = ws_root(a.ws)
     lp, ok = _acquire_run_lock(ws)
     if not ok:
@@ -2371,20 +2227,26 @@ def cmd_doctor(a) -> int:
         import psutil
         for p in psutil.process_iter(["name", "pid"]):
             nm = (p.info["name"] or "").lower()
-            if nm.startswith(("workbuddy", "loomy")):
+            if nm.startswith("workbuddy"):
                 procs.append((p.info["name"], p.info["pid"]))
     except Exception as e:  # noqa: BLE001
         print(f"  进程检查跳过：{e}")
     names = sorted({n for n, _ in procs})
-    print(f"  进程：{names or '未发现 WorkBuddy / Loomy 在运行'}")
-    for ag in ("workbuddy", "loomy"):
+    print(f"  进程：{names or '未发现 WorkBuddy 在运行'}")
+    for ag in DEFAULT_AGENTS:
         ws_ = _find_windows(ag)
         if ws_:
             print(f"  {label(ag)} 窗口：" + "; ".join(f"[{w['title']}] {w['cls']}" for w in ws_[:3]))
         else:
             print(f"  {label(ag)} 窗口：未找到")
-    tg = _cdp_targets(9222)
-    print(f"  CDP 9222：{'可用，页面 ' + str(len(tg)) + ' 个' if tg else '不可达（仅 Loomy 调试端口打开时可用）'}")
+    # 通道体检直接用 bridge.check（不依赖 requests；requests 没装时也能如实报 9223 状态）
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import bridge  # type: ignore
+        ch = bridge.check("workbuddy")
+        print(f"  CDP 9223：{'可用 — ' + ch['detail'] if ch['ok'] else '不可用 — ' + ch['detail']}")
+    except Exception as e:  # noqa: BLE001
+        print(f"  CDP 9223：检查失败 {e}")
     if a.ws:
         st = load_state(a.ws)
         print(f"  工作区 {ws_root(a.ws)}：{len(st['tasks'])} 个任务")
@@ -2393,7 +2255,7 @@ def cmd_doctor(a) -> int:
 
 # ----------------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dab.py", description="双智能体协同调度器（豆包中枢 → WorkBuddy / Loomy）")
+    p = argparse.ArgumentParser(prog="dab.py", description="协同调度器（豆包中枢 → WorkBuddy；已剔除 Loomy）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init", help="初始化协作工作区")
@@ -2402,7 +2264,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("send", help="新建任务卡并写入对方信箱")
     s.add_argument("ws")
-    s.add_argument("--to", required=True, help="workbuddy 或 loomy")
+    s.add_argument("--to", required=True, help="执行方：只能是 workbuddy")
     s.add_argument("--title", required=True)
     s.add_argument("--brief", required=True, help="任务说明文件路径；'-' 表示从标准输入读")
     s.add_argument("--out", default="result.csv", help="结果文件名（默认 result.csv）")
