@@ -110,7 +110,7 @@ def watch(directory: str, newer: str = "", keyword: str = "", min_size: int = 80
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="盯目录抓 WorkBuddy/Loomy 新回复（文件名可漂移）")
+    ap = argparse.ArgumentParser(description="盯目录抓 WorkBuddy 新回复（文件名可漂移）")
     ap.add_argument("dir", help="要扫描的回复目录")
     ap.add_argument("--newer", default="", help="时间戳或基准文件路径（只认晚于它的文件）")
     ap.add_argument("--keyword", default="", help="文件名或正文需命中的关键词，多个用 | 分隔")

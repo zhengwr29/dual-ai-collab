@@ -25,7 +25,7 @@ WorkBuddy 是单页应用，一个 CDP 端口（默认 9223）只对应“当前
         发送后回读顶栏与页面尾部，确认消息首行上屏。
 
 退出码：0 成功；2 会话不匹配 / 找不到；3 对方正在生成；4 无输入框 / 通道异常；
-5 发送失败。仅支持 WorkBuddy（Loomy 无任务会话侧栏）。
+5 发送失败。仅支持 WorkBuddy（已剔除 Loomy）。
 
 端口可用 --port 或环境变量 DAB_WORKBUDDY_PORT 覆盖。
 """
@@ -51,6 +51,7 @@ TOP_JS = r"""(function(){
 EDITOR_JS = r"""!!document.querySelector('[contenteditable="true"]')"""
 
 # 侧栏会话项（WorkBuddy 实测类名 .conversation-item）；返回 JSON 字符串
+# 5.14.2 选中态是子元素上的 CSS Modules 类 _selected_xxx（不是 .conversation-item 自身的 active），一并识别
 ITEMS_JS = r"""
 (() => {
   const nodes = [...document.querySelectorAll('.conversation-item')];
@@ -58,9 +59,11 @@ ITEMS_JS = r"""
     const r = e.getBoundingClientRect();
     const cls = String(e.className || '');
     const cur = e.getAttribute('aria-current') || '';
+    const childSel = e.querySelector('[class*="selected"], [class*="is-active"], [aria-current="page"]');
+    const childCls = childSel ? String(childSel.className || '') : '';
     return {
       t: (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80),
-      active: /active|selected|current|is-active/i.test(cls + ' ' + cur),
+      active: /active|selected|current|is-active/i.test(cls + ' ' + cur + ' ' + childCls),
       cur: cur,
       x: Math.round(r.x), y: Math.round(r.y),
       w: Math.round(r.width), h: Math.round(r.height),
