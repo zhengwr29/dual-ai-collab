@@ -82,5 +82,9 @@ check("send --help 含 keyword/file",
       r2.returncode == 0 and "keyword" in r2.stdout and "file" in r2.stdout,
       f"rc={r2.returncode} {r2.stderr[-200:]}")
 
+# 10) 5.14.2 选中态在子元素 _selected_xxx 上：ITEMS_JS 必须检测子元素 selected 类
+check("ITEMS_JS 检测子元素 selected 类以标 ★",
+      '[class*="selected"]' in wb_chat.ITEMS_JS and "childCls" in wb_chat.ITEMS_JS)
+
 print(f"\nwb_chat 安全闸测试：{passed} 通过 / {failed} 失败")
 sys.exit(1 if failed else 0)
