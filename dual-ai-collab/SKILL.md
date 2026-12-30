@@ -118,7 +118,7 @@ $ws = "<本次工作区绝对路径>"
 ## 7. 自检与回归
 
 ```powershell
-pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 9 个套件（全绿退出码 0）
+pwsh -NoProfile -File "$S\run_all_tests.ps1"           # py_compile + 11 个套件（全绿退出码 0）
 pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
 ```
 
@@ -141,6 +141,32 @@ pwsh -NoProfile -File "$S\run_all_tests.ps1" -Quick    # 只跑编译 + gate3
 - 等待期间每 30 秒有 `[wait_file] 等待…` 心跳；长任务可把 `--timeout` 调大（如 1800），超时前不要重复向对方发“？”或催办。
 - 已经把任务交给 `dab.py escort/run` 或 `wait --auto` 的，直接用它们等；其它人工送审（如 WorkBuddy 审核意见、豆包接手返修）统一用 `wait_file.py`。
 - 每轮把“已发→等待中→已收→下一步”写入 `进度.md`，便于用户和下一班次接手。
+
+### 7.6 对方文件名会漂移：盯目录而不是猜死文件名（watch_reply.py）
+
+`wait_file.py` 等的是任务卡写死的确定路径；若 WorkBuddy/Loomy 常自行改名（约定 `WB_审核.md`，实际写成“给豆包的回复.txt”），改用目录轮询：
+
+```powershell
+& $py -X utf8 "$S\watch_reply.py" "<回复目录>" --newer "<派工单绝对路径>" --keyword "审核|结论" --min-size 200 --timeout 1200 --interval 5
+```
+
+- 扫描目录下 `.txt/.md`，只取晚于基准、够大、文件名或正文命中关键词的最新文件，大小稳定后打印 `FOUND <路径>` 与全文，rc=0；超时 rc=2；目录/基准不存在 rc=1。
+- 路径确定优先 `wait_file.py`（支持 `--expect`、稳定秒数）；文件名不可控用本脚本；两者都在本回合内阻塞，不要结束回合。
+
+### 7.7 一个 WorkBuddy 并行多个任务：发送前先验明会话（wb_chat.py）
+
+WorkBuddy 是单页 SPA，9223 只对应“当前打开的会话”；另一个主控/任务可能正在同一窗口跑别的活（如圆卷排版、评卷）。直接 `send` 可能串话。多任务共用窗口时：
+
+```powershell
+& $py -X utf8 "$S\wb_chat.py" list                      # 只读：当前顶栏、是否生成中、侧栏会话
+& $py -X utf8 "$S\wb_chat.py" switch "正弦"            # 真实鼠标点击切换并轮询顶栏确认（不碰停止）
+& $py -X utf8 "$S\wb_chat.py" send "正弦" 送审单.txt    # 校验 标题匹配+空闲+输入框 后才发，发完回读
+```
+
+- `send` 安全闸：标题不含关键词 → `ABORT_WRONG_CHAT`(rc=2)；对方生成中 → `ABORT_BUSY`(rc=3)；无输入框/通道异常 → `ABORT_NO_EDITOR`(rc=4)；发送失败 rc=5。**被 ABORT 不要加 `--force` 硬发**；等对方任务落盘、窗口空闲且顶栏正确后再发。关键词要足够独特，避免匹配到近似会话名。
+- 若另一任务明确要求会话隔离（任务书写明勿切换/勿在该会话发消息）且正在生成，在其活跃期**不 switch、不抢通道、不发消息、不停止**；先把本方可交付物与待送材料落盘留痕，等安全窗口（对方报告落盘且长时间无“停止”）再 `list → switch → send`。
+- `switch` 用 CDP 真实坐标点击（DOM `.click()` 实测可能不切换），切换后轮询顶栏确认；发送后若顶栏被别的流程切走，只告警、**不要重发**（消息已进入发送时的会话，重发会重复）。
+- 已知残余竞态：预检与 `send_text` 是两次 CDP 连接；彻底原子校验（`send_text(expected_chat=...)`）计划在后续版本提供。
 
 ## 8. 换电脑迁移
 
