@@ -156,7 +156,7 @@ def main():
         rcD, outD = T.run("send", wsD, "--to", "workbudy", "--title", "拼错", "--brief", bp,
                           "--columns", "密号,得分", "--key", "密号", "--min-rows", "3", "--out", "out.csv")
         stD = json.loads((wsD / "state.json").read_text(encoding="utf-8"))
-        T.check("D send --to workbudy：报错 rc=1、提示只能是 workbuddy / loomy、state 没多任务",
+        T.check("D send --to workbudy：报错 rc=1、提示只能是 workbuddy、state 没多任务",
                 rcD == 1 and "只能是" in outD and len(stD["tasks"]) == 0, outD[-300:])
         # 历史遗留的坏任务（手工改 state）push 时给可读错误
         tidD, _, _ = T.new_task(wsD, tmp, "遗留坏任务")
