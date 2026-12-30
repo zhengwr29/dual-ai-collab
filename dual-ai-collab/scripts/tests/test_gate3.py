@@ -338,7 +338,7 @@ def main():
             h2 = json.loads(resp.read().decode("utf-8"))
         check("C6 默认 serve /health 标注 ws_mode=legacy-global-only",
               h2.get("ok") is True and h2.get("ws_mode") == "legacy-global-only" and h2.get("ws") == [], h2)
-        pbody = json.dumps({"agent": "loomy", "task": "TP", "pct": 10, "stage": "read", "text": "默认服务带ws", "ws": str(wsA)}).encode("utf-8")
+        pbody = json.dumps({"agent": "workbuddy", "task": "TP", "pct": 10, "stage": "read", "text": "默认服务带ws", "ws": str(wsA)}).encode("utf-8")
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{port2}/report", data=pbody,
                                          headers={"Content-Type": "application/json"}, method="POST")
