@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-端到端演练：用「模拟智能体」把 dab.py 全流程跑通（不碰真实 WorkBuddy / Loomy）。
+端到端演练：用「模拟智能体」把 dab.py 全流程跑通（不碰真实 WorkBuddy）。已剔除 Loomy，只演练 WorkBuddy 两轮任务。
 
 跑法：python tests\\run_demo.py
 产出：双智能体协同\\示例_双评\\  （一个真实的演练工作区，可直接打开看）
@@ -63,23 +63,27 @@ def main():
 
     brief = BASE / "示例_双评" / "任务说明_双评.md"
     DEMO_WS.mkdir(parents=True, exist_ok=True)
-    brief.write_text(brief_text("第一轮双盲"), encoding="utf-8")
+    brief.write_text(brief_text("第1轮"), encoding="utf-8")
 
-    print("=" * 20, "② 豆包给两个智能体各派一张任务卡", "=" * 20)
-    r1 = run("send", DEMO_WS, "--to", "workbuddy", "--title", "32题双评·盲评A",
+    print("=" * 20, "② 豆包给 WorkBuddy 派两张任务卡（第 1 轮 / 第 2 轮复核）", "=" * 20)
+    r1 = run("send", DEMO_WS, "--to", "workbuddy", "--title", "32题双评·第1轮",
              "--brief", brief, "--columns", "密号,得分", "--key", "密号",
              "--min-rows", "24", "--deadline-min", "120", expect=0)
-    r2 = run("send", DEMO_WS, "--to", "loomy", "--title", "32题双评·盲评B",
+    r2 = run("send", DEMO_WS, "--to", "workbuddy", "--title", "32题双评·第2轮复核",
              "--brief", brief, "--columns", "密号,得分", "--key", "密号",
              "--min-rows", "24", "--deadline-min", "120", expect=0)
     tid_a = [l for l in r1.stdout.splitlines() if l.startswith("[send]")][0].split()[2]
     tid_b = [l for l in r2.stdout.splitlines() if l.startswith("[send]")][0].split()[2]
-    print(f"任务号：WorkBuddy={tid_a}  Loomy={tid_b}")
+    print(f"任务号：第1轮={tid_a}  第2轮={tid_b}（均派给 WorkBuddy）")
+    # 已剔除 Loomy：确认 --to loomy 被明确拒绝（不建任务）
+    rl = run("send", DEMO_WS, "--to", "loomy", "--title", "已剔除的Loomy", "--brief", brief, quiet=True)
+    assert rl.returncode == 1 and "只能是 workbuddy" in (rl.stdout + rl.stderr), "loomy 应被拒绝"
+    print("  [检查] --to loomy 已被拒绝（Loomy 支持已剔除）")
 
     print("=" * 20, "③ 干跑敲门：只探查通道，不真正发送", "=" * 20)
     rp = run("push", DEMO_WS, tid_a, expect=(0, 2), quiet=False)
 
-    print("=" * 20, "④ 模拟两位智能体交卷（各写结果 + DONE）", "=" * 20)
+    print("=" * 20, "④ 模拟 WorkBuddy 两轮交卷（各写结果 + DONE）", "=" * 20)
     import random
     rnd = random.Random(32)
     ids = [str(18588800 + i) for i in range(24)]
@@ -90,7 +94,7 @@ def main():
     grades_b[ids[7]] = grades_a[ids[7]] + 1
     grades_b[ids[15]] = grades_a[ids[15]] - 1
 
-    for tid, agent, g in ((tid_a, "workbuddy", grades_a), (tid_b, "loomy", grades_b)):
+    for tid, agent, g in ((tid_a, "workbuddy", grades_a), (tid_b, "workbuddy", grades_b)):
         rows = [(k, g[k]) for k in ids]
         out_p = DEMO_WS / "outbox" / agent / f"{tid}_result.csv"
         write_csv(out_p, rows)
@@ -105,7 +109,7 @@ def main():
     print("=" * 20, "⑥ 看板", "=" * 20)
     run("status", DEMO_WS, expect=0)
 
-    print("=" * 20, "⑦ 双评比对（阈值 2 分）", "=" * 20)
+    print("=" * 20, "⑦ 两轮核对差异（阈值 2 分）", "=" * 20)
     rc = run("compare", DEMO_WS, tid_a, tid_b, "--key", "密号", "--value", "得分", "--threshold", "2", expect=(0, 4))
     assert rc.returncode == 4, "应检出 1 卷差值≥2 的分歧"
 

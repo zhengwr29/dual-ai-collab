@@ -73,10 +73,10 @@ def main():
         print("① 正常路径 + 同分比对（应无达阈值分歧，返回 0）")
         ws = mk_ws(root, "ws_ok")
         _, ta = send(ws, brief, "workbuddy")
-        _, tb = send(ws, brief, "loomy")
+        _, tb = send(ws, brief, "workbuddy")
         rows = [("S001", 7), ("S002", 8), ("S003", 6)]
         write_out(ws, ta, "workbuddy", rows)
-        write_out(ws, tb, "loomy", rows)
+        write_out(ws, tb, "workbuddy", rows)
         for tid in (ta, tb):
             rc, out = run("wait", ws, tid, "--timeout", "5", "--interval", "1", "--auto")
             check(f"wait --auto 正常验收归档 {tid}", rc == 0 and "[collect]" in out, out[-200:])
@@ -130,16 +130,16 @@ def main():
         check("未通过验收 collect 被拒", rc == 1 and "先验收通过" in out, out[-200:])
 
         print("⑧ 参数校验：主键不在列里")
-        rc, out = run("send", ws6, "--to", "loomy", "--title", "x", "--brief", brief,
+        rc, out = run("send", ws6, "--to", "workbuddy", "--title", "x", "--brief", brief,
                       "--columns", "密号,得分", "--key", "学号")
         check("主键不在 columns → 报错", rc == 1 and "不在 columns" in out, out[-200:])
 
         print("⑨ 数值型差异与文本型差异")
         ws7 = mk_ws(root, "ws_txt")
         _, a = send(ws7, brief, "workbuddy")
-        _, b = send(ws7, brief, "loomy")
+        _, b = send(ws7, brief, "workbuddy")
         write_out(ws7, a, "workbuddy", [("S001", 7), ("S002", 8)])
-        write_out(ws7, b, "loomy", [("S001", 9), ("S002", 8)])  # S001 差 2
+        write_out(ws7, b, "workbuddy", [("S001", 9), ("S002", 8)])  # S001 差 2
         for tid in (a, b):
             run("wait", ws7, tid, "--timeout", "5", "--interval", "1", "--auto")
         rc, out = run("compare", ws7, a, b, "--key", "密号", "--value", "得分", "--threshold", "2")
