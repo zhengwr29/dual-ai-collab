@@ -3,7 +3,8 @@
 """
 bridge.py v2 —— 双智能体后台控制 + 事件推送 + 主动报告口（纯标准库，Python 3.9+）
 
-基础（同 v1）：CDP 9223 WorkBuddy / 9222 Loomy，后台发消息、读页面（不抢焦点，最小化可用）
+基础（同 v1）：CDP 9223 WorkBuddy，后台发消息、读页面（不抢焦点，最小化可用）
+说明：2026-12-30 起已剔除 Loomy 支持，仅面向 WorkBuddy（传其他 agent 名会被拒绝）。
 
 v2 新增：
   watch     持续监听两个 agent 页面：一有变化就出事件（进行中 / 回复完成），
@@ -21,18 +22,18 @@ v2 新增：
 用法：
   python bridge.py status
   python bridge.py send workbuddy "文字"
-  python bridge.py ask loomy "文字" --timeout 180
+  python bridge.py ask workbuddy "文字" --timeout 180
   python bridge.py newchat workbuddy
   python bridge.py reply workbuddy
   python bridge.py stop workbuddy
   python bridge.py interrupt workbuddy "文字" [--wait 15]
-  python bridge.py watch [--duration 120] [--out events.jsonl] [--json] [--agents both|workbuddy|loomy]
+  python bridge.py watch [--duration 120] [--out events.jsonl] [--json]
   python bridge.py report workbuddy "进度 50%" --task T20261227-001 --pct 50
   python bridge.py reports 20
   python bridge.py serve --port 18765
   python bridge.py guard [--watch] [--interval 15]
   python bridge.py autostart install|uninstall|status
-  python bridge.py ping both
+  python bridge.py ping
 """
 from __future__ import annotations
 
@@ -51,11 +52,17 @@ import time
 import urllib.parse
 import urllib.request
 
-PORTS = {"workbuddy": 9223, "loomy": 9222}
+# 2026-12-30 起已剔除 Loomy：只保留 WorkBuddy 一个执行方
+AGENTS = ("workbuddy",)
+ONLY_WB_MSG = "只支持 workbuddy（Loomy 支持已剔除）"
+PORTS = {"workbuddy": 9223}
 EXES = {
     "workbuddy": r"C:\Users\Administrator\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe",
-    "loomy": r"C:\Program Files\Loomy\Loomy.exe",
 }
+
+
+def _agent_ok(agent: str) -> bool:
+    return agent in AGENTS
 
 
 def _resolve_exe(agent: str) -> str:
@@ -67,22 +74,15 @@ def _resolve_exe(agent: str) -> str:
     local = os.environ.get("LOCALAPPDATA", "")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-    if agent == "workbuddy":
-        names = [("Programs", "WorkBuddy", "WorkBuddy.exe"), ("WorkBuddy", "WorkBuddy.exe")]
-        for base in (local, pf, pf86):
-            if base:
-                cands += [os.path.join(base, *n) for n in names]
-    else:
-        names = [("Loomy", "Loomy.exe"), ("Programs", "Loomy", "Loomy.exe")]
-        for base in (pf, pf86, local):
-            if base:
-                cands += [os.path.join(base, *n) for n in names]
+    names = [("Programs", "WorkBuddy", "WorkBuddy.exe"), ("WorkBuddy", "WorkBuddy.exe")]
+    for base in (local, pf, pf86):
+        if base:
+            cands += [os.path.join(base, *n) for n in names]
     for c in cands:
         if c and os.path.exists(c):
             return c
     return EXES.get(agent, "")
-KILL_PREFIX = {"workbuddy": ("workbuddy-app.exe", "workbuddy.exe", "workbuddy-cu.exe", "workbuddy-cua.exe"),
-               "loomy": ("loomy.exe",)}
+KILL_PREFIX = {"workbuddy": ("workbuddy-app.exe", "workbuddy.exe", "workbuddy-cu.exe", "workbuddy-cua.exe")}
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT_DIR = os.environ.get("DAB_REPORT_DIR") or os.path.join(_HERE, "报告箱")
@@ -229,13 +229,10 @@ def _targets(port: int) -> list[dict]:
 
 
 def find_page(agent: str) -> dict | None:
+    if not _agent_ok(agent):
+        return None
     port = PORTS[agent]
     pages = [t for t in _targets(port) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-    if agent == "loomy":
-        for t in pages:
-            if "index.html" in str(t.get("url", "")):
-                return t
-        return None
     for t in pages:
         blob = (str(t.get("title", "")) + str(t.get("url", ""))).lower()
         if "workbuddy" in blob:
@@ -243,14 +240,41 @@ def find_page(agent: str) -> dict | None:
     return None
 
 
+def _hidden_kwargs() -> dict:
+    """从 pythonw 等无控制台进程调子进程时不给它新开控制台窗口（否则会弹黑框）。"""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return {"startupinfo": si,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def _kill(agent: str) -> int:
+    """按 agent 自己的进程名结束进程（taskkill，全程无窗口）。返回成功结束的映像名数。"""
     if os.name != "nt":
         return 0
     n = 0
-    out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                          "Get-Process | Where-Object {$_.ProcessName -match '^(WorkBuddy|workbuddy)'} | Stop-Process -Force"],
-                         capture_output=True, text=True)
+    for img in KILL_PREFIX.get(agent, ()):
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/IM", img],
+                               capture_output=True, text=True, **_hidden_kwargs())
+            if r.returncode == 0:
+                n += 1
+        except Exception:
+            pass
     return n
+
+
+def _launch_env(agent: str, base_env: dict | None = None) -> dict:
+    """构造拉起环境。WorkBuddy 5.14.2 起打包态会剥掉 --remote-debugging-port 参数，
+    实测必须同时设 NODE_ENV=development + WORKBUDDY_REMOTE_DEBUGGING_PORT=<端口> 才会监听 9223。"""
+    env = dict(os.environ if base_env is None else base_env)
+    if agent == "workbuddy":
+        env["NODE_ENV"] = "development"
+        env["WORKBUDDY_REMOTE_DEBUGGING_PORT"] = str(PORTS["workbuddy"])
+    return env
 
 
 def _launch(agent: str) -> bool:
@@ -260,32 +284,79 @@ def _launch(agent: str) -> bool:
     try:
         subprocess.Popen([exe, f"--remote-debugging-port={PORTS[agent]}"],
                          cwd=os.path.dirname(exe),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True,
+                         env=_launch_env(agent),
+                         **_hidden_kwargs())
         return True
     except Exception:
         return False
 
 
+# 拉起失败冷却：避免「强杀 → 带端口重拉 → 端口始终不开 → 下一轮再杀」的死循环
+# （旧版 guard_watch 曾因此把 WorkBuddy 每分钟强杀重启一次，并每轮弹一个控制台黑框）
+RELAUNCH_BLOCK_BASE = {"workbuddy": 300.0}                     # 连续失败第 1 次的冷却秒数
+RELAUNCH_BLOCK_CAP = 1800.0                                   # 指数退避上限
+RELAUNCH_MAX_FAILS = 3                                        # 连续失败达此次数后长暂停，不再反复强杀
+RELAUNCH_BLOCK_LONG = 21600.0                                 # 长暂停秒数（6 小时）
+_RELAUNCH_BLOCK: dict[str, tuple[float, int]] = {}            # agent -> (解禁时间戳, 连续失败次数)
+
+
+def reset_relaunch_block(agent: str) -> None:
+    """agent 已在线时清掉失败冷却计数。"""
+    _RELAUNCH_BLOCK.pop(agent, None)
+
+
+def _relaunch_block_left(agent: str) -> float:
+    blk = _RELAUNCH_BLOCK.get(agent)
+    if not blk:
+        return 0.0
+    left = blk[0] - time.time()
+    return left if left > 0 else 0.0
+
+
 def ensure_agent(agent: str, relaunch: bool = True, timeout: float = 45.0) -> tuple[bool, str]:
-    """确保 agent 的 CDP 页面可用。在线→直接返回；不在线→带调试端口拉起。"""
+    """确保 agent 的 CDP 页面可用。在线→直接返回；不在线→带调试端口拉起。
+
+    拉起失败后按指数退避冷却（连续失败 3 次转长暂停），冷却期内直接返回失败、不再杀进程重试。
+    """
+    if not _agent_ok(agent):
+        return False, ONLY_WB_MSG
     t = find_page(agent)
     if t:
+        reset_relaunch_block(agent)
         return True, "在线"
     if not relaunch:
         return False, f"端口 {PORTS[agent]} 未开"
-    if agent == "workbuddy":
-        _kill(agent)          # 单实例锁：旧实例不带端口就得先关掉
-        time.sleep(1.5)
-    if not _launch(agent):
+    left = _relaunch_block_left(agent)
+    if left > 0:
+        fails = _RELAUNCH_BLOCK.get(agent, (0.0, 0))[1]
+        return False, (f"冷却中：端口 {PORTS[agent]} 未开，但已连续 {fails} 次拉起失败，"
+                       f"{int(left)} 秒后再试（不再反复强杀运行中的 {agent}）")
+    _kill(agent)          # 单实例锁：旧实例不带端口就得先关掉
+    time.sleep(1.5)
+    launched = _launch(agent)
+    if launched:
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            t = find_page(agent)
+            if t:
+                reset_relaunch_block(agent)
+                return True, "已重新拉起"
+            time.sleep(1.5)
+    fails = _RELAUNCH_BLOCK.get(agent, (0.0, 0))[1] + 1
+    if fails >= RELAUNCH_MAX_FAILS:
+        wait_s = RELAUNCH_BLOCK_LONG
+        tip = f"连续 {fails} 次拉起失败，暂停自动拉起 {int(wait_s // 3600)} 小时（已带 NODE_ENV=development + WORKBUDDY_REMOTE_DEBUGGING_PORT 拉起；若仍不开请检查 WorkBuddy 版本/安装目录）"
+    else:
+        wait_s = min(RELAUNCH_BLOCK_CAP, RELAUNCH_BLOCK_BASE.get(agent, 300.0) * (2 ** (fails - 1)))
+        tip = f"已进入冷却，{int(wait_s)} 秒后再试"
+    _RELAUNCH_BLOCK[agent] = (time.time() + wait_s, fails)
+    if not launched:
         return False, (f"找不到可执行文件：{EXES.get(agent)}（已自动找常见安装路径；"
-                       f"仍找不到请设环境变量 DAB_{agent.upper()}_EXE 指向 exe）")
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        t = find_page(agent)
-        if t:
-            return True, "已重新拉起"
-        time.sleep(1.5)
-    return False, f"拉起 {agent} 后 {int(timeout)} 秒内没等到调试端口 {PORTS[agent]}"
+                       f"仍找不到请设环境变量 DAB_{agent.upper()}_EXE 指向 exe）；{tip}")
+    return False, f"拉起 {agent} 后 {int(timeout)} 秒内没等到调试端口 {PORTS[agent]}；{tip}"
 
 
 def open_cdp(agent: str) -> CDP:
@@ -299,30 +370,22 @@ def open_cdp(agent: str) -> CDP:
 # ----------------------------------------------------------------------------- 通道体检
 def check(agent: str) -> dict:
     """返回 {ok, stage, detail}；stage: port/page/ready/login"""
+    if not _agent_ok(agent):
+        return {"ok": False, "stage": "unknown", "detail": ONLY_WB_MSG}
     t = find_page(agent)
     if not t:
         return {"ok": False, "stage": "port", "detail": f"端口 {PORTS[agent]} 未开（未带调试端口启动或未运行）"}
     try:
         c = CDP(t["webSocketDebuggerUrl"], timeout=8)
         title = c.ev("document.title") or ""
-        if agent == "workbuddy":
-            ed = c.ev("document.querySelectorAll('[contenteditable=\"true\"]').length") or 0
-            txt = c.ev("document.body.innerText.slice(0,200)") or ""
-            c.close()
-            if ed:
-                return {"ok": True, "stage": "ready", "detail": f"页面就绪（{title}），输入框 contenteditable 可用"}
-            if "登录" in txt or "扫码" in txt:
-                return {"ok": False, "stage": "login", "detail": "停在登录页，需要你在窗口里登录一次"}
-            return {"ok": False, "stage": "page", "detail": "页面已连上，但没找到输入框（可能还在加载）"}
-        # loomy
-        ta = c.ev("document.querySelectorAll('textarea').length") or 0
-        txt = c.ev("document.body.innerText.slice(0,300)") or ""
+        ed = c.ev("document.querySelectorAll('[contenteditable=\"true\"]').length") or 0
+        txt = c.ev("document.body.innerText.slice(0,200)") or ""
         c.close()
-        if ta:
-            return {"ok": True, "stage": "ready", "detail": f"页面就绪（{title}），textarea 输入框可用"}
-        if "登录 / 注册" in txt:
+        if ed:
+            return {"ok": True, "stage": "ready", "detail": f"页面就绪（{title}），输入框 contenteditable 可用"}
+        if "登录" in txt or "扫码" in txt:
             return {"ok": False, "stage": "login", "detail": "停在登录页，需要你在窗口里登录一次"}
-        return {"ok": False, "stage": "page", "detail": "页面已连上，但没找到输入框"}
+        return {"ok": False, "stage": "page", "detail": "页面已连上，但没找到输入框（可能还在加载）"}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "stage": "page", "detail": f"{type(e).__name__}: {e}"}
 
@@ -332,29 +395,7 @@ WB_FOCUS = "(() => {const e=document.querySelector('[contenteditable=\"true\"]')
 WB_READ = "(() => {const e=document.querySelector('[contenteditable=\"true\"]'); return e ? e.innerText : '';})()"
 WB_SEND = "(() => {const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'').trim()==='发送'); if(!b) return 'NO_BTN'; if(b.disabled) return 'DISABLED'; b.click(); return 'CLICKED';})()"
 
-LOOMY_SET = """
-(() => {
-  const ta = document.querySelector('textarea');
-  if (!ta) return 'NO_TA';
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-  setter.call(ta, __MSG__);
-  ta.dispatchEvent(new Event('input', {bubbles: true}));
-  ta.focus();
-  return 'SET len=' + ta.value.length;
-})()
-"""
-LOOMY_READ = "(document.querySelector('textarea') ? document.querySelector('textarea').value : '')"
-LOOMY_SEND = """
-(() => {
-  const b = [...document.querySelectorAll('button')].find(x => /^(发送|Send|提交)$/i.test((x.getAttribute('aria-label') || x.title || x.innerText || '').trim()));
-  if (!b) return 'NO_BTN';
-  if (b.disabled) return 'DISABLED';
-  b.click();
-  return 'CLICKED';
-})()
-"""
-
-# 页面状态：尾巴文本 + 是否在生成（按“停止/停止生成”按钮判 busy；WorkBuddy 是按钮 aria-label=停止，Loomy 是文字=停止生成）
+# 页面状态：尾巴文本 + 是否在生成（按“停止/停止生成”按钮判 busy）
 PAGE_STATE = r"""
 (() => {
   const txt = document.body ? (document.body.innerText || '') : '';
@@ -385,47 +426,32 @@ def _wb_empty(txt: str) -> bool:
 
 
 def send_text(agent: str, text: str) -> tuple[bool, str]:
-    """后台把 text 写进 agent 的输入框并点发送。返回 (ok, detail)。"""
+    """后台把 text 写进 WorkBuddy 输入框并点发送。返回 (ok, detail)。"""
+    if not _agent_ok(agent):
+        return False, ONLY_WB_MSG
     c = open_cdp(agent)
     try:
-        if agent == "workbuddy":
-            f = c.ev(WB_FOCUS)
-            if f != "FOCUSED":
-                return False, f"聚焦输入框失败：{f}"
-            # 先全选（若有草稿则替换），再 insertText 写入
-            c.call("Input.dispatchKeyEvent", type="keyDown", modifiers=2, key="a", code="KeyA",
-                   windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
-            c.call("Input.dispatchKeyEvent", type="keyUp", modifiers=2, key="a", code="KeyA",
-                   windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
-            c.call("Input.insertText", text=text)
-            time.sleep(0.6)
-            cur = c.ev(WB_READ) or ""
-            if text[:20] not in cur:
-                return False, f"文字没写进去（当前输入框：{cur[:40]!r}）"
-            r = c.ev(WB_SEND)
-            if r != "CLICKED":
-                return False, f"点发送失败：{r}（文字已填入，可手动点发送）"
-            time.sleep(1.0)
-            left = c.ev(WB_READ) or ""
-            if not _wb_empty(left):
-                return False, f"点了发送但输入框仍有残留：{left[:60]!r}（请检查是否已发出）"
-            return True, "WorkBuddy 已发送（输入框已清空）"
-        # loomy
-        r = c.ev(LOOMY_SET.replace("__MSG__", json.dumps(text, ensure_ascii=False)))
-        if not isinstance(r, str) or not r.startswith("SET"):
-            return False, f"写入输入框失败：{r}"
-        time.sleep(0.4)
-        cur = c.ev(LOOMY_READ) or ""
+        f = c.ev(WB_FOCUS)
+        if f != "FOCUSED":
+            return False, f"聚焦输入框失败：{f}"
+        # 先全选（若有草稿则替换），再 insertText 写入
+        c.call("Input.dispatchKeyEvent", type="keyDown", modifiers=2, key="a", code="KeyA",
+               windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
+        c.call("Input.dispatchKeyEvent", type="keyUp", modifiers=2, key="a", code="KeyA",
+               windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
+        c.call("Input.insertText", text=text)
+        time.sleep(0.6)
+        cur = c.ev(WB_READ) or ""
         if text[:20] not in cur:
-            return False, f"文字没写进去（当前：{cur[:40]!r}）"
-        r2 = c.ev(LOOMY_SEND)
-        if r2 != "CLICKED":
-            return False, f"点发送失败：{r2}"
+            return False, f"文字没写进去（当前输入框：{cur[:40]!r}）"
+        r = c.ev(WB_SEND)
+        if r != "CLICKED":
+            return False, f"点发送失败：{r}（文字已填入，可手动点发送）"
         time.sleep(1.0)
-        left = (c.ev(LOOMY_READ) or "").strip()
-        if left:
-            return False, f"点了发送但输入框仍有残留：{left[:60]!r}"
-        return True, "Loomy 已发送（输入框已清空）"
+        left = c.ev(WB_READ) or ""
+        if not _wb_empty(left):
+            return False, f"点了发送但输入框仍有残留：{left[:60]!r}（请检查是否已发出）"
+        return True, "WorkBuddy 已发送（输入框已清空）"
     finally:
         c.close()
 
@@ -511,10 +537,12 @@ def read_state_wb(c: CDP) -> dict:
 
 
 def get_state(agent: str) -> dict:
-    """打开→读状态→关闭 的便捷封装（WorkBuddy 走结构化观测，Loomy 走原 read_state）。"""
+    """打开→读状态→关闭 的便捷封装（仅 WorkBuddy，走结构化观测）。"""
+    if not _agent_ok(agent):
+        raise ValueError(ONLY_WB_MSG)
     c = open_cdp(agent)
     try:
-        return read_state_wb(c) if agent == "workbuddy" else read_state(c)
+        return read_state_wb(c)
     finally:
         c.close()
 
@@ -545,13 +573,11 @@ def _wb_last_id(st: dict) -> str:
 
 
 def _obs_sig(agent: str, st: dict):
-    """事件/等待用的变化签名：WorkBuddy 只看“最后一张卡片 id/状态/标题/正文长度 + busy”，
-    不受侧栏历史、推荐按钮等页面噪声影响；Loomy 仍用 (tail, busy)。"""
-    if agent == "workbuddy":
-        last = st.get("last") or {}
-        return (bool(st.get("busy")), last.get("id") or "", last.get("status") or "",
-                last.get("title") or "", len(last.get("text") or ""))
-    return (bool(st.get("busy")), st.get("tail") or "")
+    """事件/等待用的变化签名：只看“最后一张卡片 id/状态/标题/正文长度 + busy”，
+    不受侧栏历史、推荐按钮等页面噪声影响（仅 WorkBuddy）。"""
+    last = st.get("last") or {}
+    return (bool(st.get("busy")), last.get("id") or "", last.get("status") or "",
+            last.get("title") or "", len(last.get("text") or ""))
 
 
 def _brief_last(last: dict) -> dict:
@@ -560,7 +586,7 @@ def _brief_last(last: dict) -> dict:
             "text": (last.get("text") or "")[-1200:], "time": last.get("time", "")}
 
 
-# 停止按钮：与 PAGE_STATE 的 busy 判定同一套（WorkBuddy aria-label=停止，Loomy 文字=停止生成）
+# 停止按钮：与 PAGE_STATE 的 busy 判定同一套
 STOP_JS = r"""
 (() => {
   for (const b of document.querySelectorAll('button')) {
@@ -656,8 +682,8 @@ NEW_CHAT_JS = r"""
 def new_chat(agent: str = "workbuddy", timeout: float = 15.0) -> tuple[bool, str]:
     """WorkBuddy 点“新建任务”开一个全新空对话（任务专用会话：老对话仍留在侧栏，但上下文不再互相污染）。
     实测：点完 1 秒内对话清空（frames=0）、输入框仍在、权限仍是“允许完全访问”、模型不变。"""
-    if agent != "workbuddy":
-        return False, "只有 WorkBuddy 支持一键新建任务（Loomy 需要另建任务）"
+    if not _agent_ok(agent):
+        return False, ONLY_WB_MSG
     c = open_cdp(agent)
     try:
         r = c.ev(NEW_CHAT_JS)
@@ -677,14 +703,14 @@ def new_chat(agent: str = "workbuddy", timeout: float = 15.0) -> tuple[bool, str
 
 
 def last_reply(agent: str) -> dict:
-    """读最后一条回复：WorkBuddy 返回结构化卡片信息，Loomy 返回 {text: 页面尾巴}。"""
+    """读最后一条回复：WorkBuddy 返回结构化卡片信息。"""
+    if not _agent_ok(agent):
+        raise ValueError(ONLY_WB_MSG)
     st = get_state(agent)
-    if agent == "workbuddy":
-        last = st.get("last") or {}
-        return {"agent": agent, "ready": wb_reply_ready(st), "busy": bool(st.get("busy")),
-                "id": last.get("id", ""), "status": last.get("status", ""), "title": last.get("title", ""),
-                "time": last.get("time", ""), "text": last.get("text", ""), "frames": st.get("frames", 0)}
-    return {"agent": agent, "ready": not st.get("busy"), "busy": bool(st.get("busy")), "text": st.get("tail", "")}
+    last = st.get("last") or {}
+    return {"agent": agent, "ready": wb_reply_ready(st), "busy": bool(st.get("busy")),
+            "id": last.get("id", ""), "status": last.get("status", ""), "title": last.get("title", ""),
+            "time": last.get("time", ""), "text": last.get("text", ""), "frames": st.get("frames", 0)}
 
 
 # ============================================================================ v2：事件推送
@@ -721,17 +747,18 @@ def _watch_agent(agent: str, on_event, stop: threading.Event,
                  max_wait_ms: int = 1200, quiet: float = 1.5, progress_gap: float = 2.0) -> None:
     """一个 agent 的事件线程：用页面内 MutationObserver 长轮询等变化，变化即出事件。
 
-    事件：progress（页面有变化但还在动）、reply_done（静默 quiet 秒且不在生成 → 这一轮回复结束）
-    v3：WorkBuddy 走结构化观测（只看最后一张回复卡片 id/状态/标题/正文长度），侧栏历史、
-    推荐按钮等页面噪声不再触发假事件；reply_done 事件里带 reply={id,status,title,text,time}。
+    WorkBuddy 事件线程：用页面内 MutationObserver 长轮询等变化，变化即出事件。只看最后一张回复卡片
+    id/状态/标题/正文长度，侧栏历史、推荐按钮等页面噪声不再触发假事件；reply_done 事件里带
+    reply={id,status,title,text,time}。
     """
-    is_wb = (agent == "workbuddy")
+    if not _agent_ok(agent):
+        on_event({"ts": time.time(), "kind": "warn", "agent": agent, "text": ONLY_WB_MSG})
+        return
     while not stop.is_set():
         c = None
         try:
             c = open_cdp(agent)
-            rd = (lambda: read_state_wb(c)) if is_wb else (lambda: read_state(c))
-            prev = rd()
+            prev = read_state_wb(c)
             prev_sig = _obs_sig(agent, prev)
             last_change = time.time()
             pending = False
@@ -739,7 +766,7 @@ def _watch_agent(agent: str, on_event, stop: threading.Event,
             done_key = None
             while not stop.is_set():
                 c.ev_async(_wait_change_js(max_wait_ms), timeout_s=max_wait_ms / 1000.0 + 20)
-                st = rd()
+                st = read_state_wb(c)
                 now = time.time()
                 sig = _obs_sig(agent, st)
                 if sig != prev_sig:
@@ -750,21 +777,20 @@ def _watch_agent(agent: str, on_event, stop: threading.Event,
                         last_progress = now
                         ev = {"ts": now, "kind": "progress", "agent": agent,
                               "busy": bool(st["busy"]), "tail": st["tail"][-400:]}
-                        if is_wb and st.get("last"):
+                        if st.get("last"):
                             ev["reply"] = _brief_last(st["last"])
                         on_event(ev)
                 elif pending and not st["busy"] and (now - last_change) >= quiet:
-                    if is_wb and not wb_reply_ready(st):
+                    if not wb_reply_ready(st):
                         continue
                     pending = False
                     last_change = now
-                    if is_wb:
-                        key = _wb_last_id(st) + "|" + str((st.get("last") or {}).get("status") or "")
-                        if key == done_key:
-                            continue
-                        done_key = key
+                    key = _wb_last_id(st) + "|" + str((st.get("last") or {}).get("status") or "")
+                    if key == done_key:
+                        continue
+                    done_key = key
                     ev = {"ts": now, "kind": "reply_done", "agent": agent, "tail": st["tail"][-600:]}
-                    if is_wb and st.get("last"):
+                    if st.get("last"):
                         ev["reply"] = _brief_last(st["last"])
                     on_event(ev)
         except Exception as e:  # noqa: BLE001
@@ -784,16 +810,16 @@ def _watch_agent(agent: str, on_event, stop: threading.Event,
 def wait_reply(agent: str, base_state: dict | None = None, timeout: float = 240.0,
                quiet: float = 1.5, on_progress=None) -> tuple[bool, dict]:
     """发送之后用：等这一轮回复结束，返回 (ok, 最后状态)。
-    WorkBuddy：等到“出现一张新的（id 不同于发送前最后一张）回复卡片且状态为完成/取消/失败”；
-    Loomy：页面文本稳定 quiet 秒且不在生成。"""
-    is_wb = (agent == "workbuddy")
+    WorkBuddy：等到“出现一张新的（id 不同于发送前最后一张）回复卡片且状态为完成/取消/失败”。"""
+    if not _agent_ok(agent):
+        return False, {"busy": False, "tail": ONLY_WB_MSG, "last": None, "frames": 0}
     c = open_cdp(agent)
     try:
-        rd = (lambda: read_state_wb(c)) if is_wb else (lambda: read_state(c))
+        rd = lambda: read_state_wb(c)
         prev = base_state if isinstance(base_state, dict) else None
-        if prev is None or (is_wb and "frames" not in prev):
+        if prev is None or "frames" not in prev:
             prev = rd()
-        base_id = _wb_last_id(prev) if is_wb else ""
+        base_id = _wb_last_id(prev)
         prev_sig = _obs_sig(agent, prev)
         last_change = time.time()
         t0 = time.time()
@@ -814,10 +840,7 @@ def wait_reply(agent: str, base_state: dict | None = None, timeout: float = 240.
                     except Exception:
                         pass
             elif pending and not st["busy"] and (now - last_change) >= quiet:
-                if is_wb:
-                    if _wb_last_id(st) and _wb_last_id(st) != base_id and wb_reply_ready(st):
-                        return True, st
-                else:
+                if _wb_last_id(st) and _wb_last_id(st) != base_id and wb_reply_ready(st):
                     return True, st
         return False, prev
     finally:
@@ -836,12 +859,10 @@ def ask(agent: str, text: str, timeout: float = 240.0) -> tuple[bool, str, str]:
     ok2, st = wait_reply(agent, base_state=base, timeout=timeout)
     if not ok2:
         return False, f"{agent} 已发送，但 {int(timeout)} 秒内没等到回复完成", st.get("tail", "")
-    if agent == "workbuddy":
-        last = st.get("last") or {}
-        title = last.get("title") or last.get("status") or ""
-        body = last.get("text") or ""
-        return True, f"workbuddy 回复完成（{title or '已完成'}；正文 {len(body)} 字）", body
-    return True, f"{agent} 回复完成", st.get("tail", "")
+    last = st.get("last") or {}
+    title = last.get("title") or last.get("status") or ""
+    body = last.get("text") or ""
+    return True, f"workbuddy 回复完成（{title or '已完成'}；正文 {len(body)} 字）", body
 
 
 # ============================================================================ v2：主动报告口（报告箱）
@@ -849,7 +870,9 @@ _report_lock = threading.Lock()
 
 
 def _norm_ws(ws: str) -> str:
-    return os.path.abspath(os.path.expanduser(str(ws or "")))
+    # 与 dab.ws_root（Path.resolve()）保持一致：解析符号链接/NTFS 目录联接点（如 C:\…\DoubaoWork → E:\…），
+    # 否则同一工作区会出现两种 ws 字符串，导致 serve --ws 接管清单匹配失败（HTTP 403）或路径不一致。
+    return os.path.realpath(os.path.abspath(os.path.expanduser(str(ws or ""))))
 
 
 def report_file_for(ws: str = "") -> str:
@@ -1034,7 +1057,7 @@ class ReportWatcher:
             for name in sorted(os.listdir(root_abs)):
                 w = os.path.join(root_abs, name)
                 if os.path.isdir(w) and os.path.isdir(os.path.join(w, "报告箱")):
-                    out.append(os.path.abspath(w))
+                    out.append(_norm_ws(w))
         except Exception:
             pass
         return out
@@ -1145,7 +1168,7 @@ class ReportWatcher:
                 except Exception:
                     txt = ""
                 low = fn.lower()
-                ag = "workbuddy" if "workbuddy" in low else ("loomy" if "loomy" in low else "")
+                ag = "workbuddy" if "workbuddy" in low else ""
                 out.append({"ts": time.time(), "kind": "report", "agent": ag, "task": "",
                             "text": txt, "file": fn})
         return out
@@ -1162,7 +1185,7 @@ def _served_boxes() -> list[str]:
         paths += [report_file_for(w) for w in _SERVE_WS]
     if _SERVE_ROOT:
         try:
-            root_abs = os.path.abspath(os.path.expanduser(_SERVE_ROOT))
+            root_abs = _norm_ws(_SERVE_ROOT)
             for name in sorted(os.listdir(root_abs)):
                 w = os.path.join(root_abs, name)
                 if os.path.isdir(w) and os.path.isdir(os.path.join(w, "报告箱")):
@@ -1188,8 +1211,8 @@ def _ws_served(ws: str) -> bool:
     if not str(ws or "").strip():
         return False
     try:
-        want = os.path.normcase(os.path.abspath(report_file_for(_norm_ws(ws))))
-        served = {os.path.normcase(os.path.abspath(p)) for p in _served_boxes()}
+        want = os.path.normcase(_norm_ws(report_file_for(_norm_ws(ws))))
+        served = {os.path.normcase(_norm_ws(p)) for p in _served_boxes()}
         return want in served
     except Exception:
         return False
@@ -1270,8 +1293,8 @@ class _ReportHandler(http.server.BaseHTTPRequestHandler):
 
 def serve_reports(port: int = REPORT_PORT, ws_list: list[str] | None = None, root: str = "") -> None:
     global _SERVE_WS, _SERVE_ROOT
-    _SERVE_WS = [os.path.abspath(os.path.expanduser(x)) for x in (ws_list or []) if str(x).strip()]
-    _SERVE_ROOT = os.path.abspath(os.path.expanduser(root)) if root else ""
+    _SERVE_WS = [_norm_ws(x) for x in (ws_list or []) if str(x).strip()]
+    _SERVE_ROOT = _norm_ws(root) if root else ""
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), _ReportHandler)
     print(f"[serve] 报告口已开：http://127.0.0.1:{port}/report  (POST JSON: agent/task/pct/stage/text/ws)")
     print(f"[serve] 报告落盘：{REPORT_FILE}；接管报告箱：{_served_boxes()}")
@@ -1303,11 +1326,12 @@ def _say(msg: str, log_path: str | None = None) -> None:
 
 
 def guard_once() -> dict:
-    """巡检一次：两个通道谁不在线就拉起谁。返回 {agent: (状态, 说明)}"""
+    """巡检一次：WorkBuddy 通道不在线就拉起。返回 {agent: (状态, 说明)}"""
     res = {}
-    for ag in ("workbuddy", "loomy"):
+    for ag in AGENTS:
         st = check(ag)
         if st["ok"]:
+            reset_relaunch_block(ag)
             res[ag] = ("ok", st["detail"])
         else:
             ok, why = ensure_agent(ag)
@@ -1420,13 +1444,13 @@ def main(argv=None) -> int:
         return 0
     cmd = argv[0]
     if cmd == "status":
-        for ag in ("workbuddy", "loomy"):
+        for ag in AGENTS:
             r = check(ag)
             print(f"[{ag}] {'可用' if r['ok'] else '不可用'} — {r['detail']}")
         return 0
     if cmd == "send":
         if len(argv) < 3:
-            print("用法: bridge.py send <workbuddy|loomy> \"消息\"")
+            print("用法: bridge.py send workbuddy \"消息\"")
             return 1
         ok, detail = send_text(argv[1], argv[2])
         print(("[完成] " if ok else "[失败] ") + detail)
@@ -1437,7 +1461,7 @@ def main(argv=None) -> int:
         print(read_tail(ag, n))
         return 0
     if cmd == "ping":
-        targets = ["workbuddy", "loomy"] if len(argv) < 2 or argv[1] == "both" else [argv[1]]
+        targets = list(AGENTS) if len(argv) < 2 or argv[1] in ("both", "all") else [argv[1]]
         rc = 0
         for ag in targets:
             ok, detail = ping(ag)
@@ -1454,7 +1478,11 @@ def main(argv=None) -> int:
 
     if cmd == "reply":
         ag = argv[1] if len(argv) > 1 and not argv[1].startswith("--") else "workbuddy"
-        r = last_reply(ag)
+        try:
+            r = last_reply(ag)
+        except ValueError as e:
+            print(f"[失败] {e}")
+            return 1
         print(f"[reply] {ag} busy={r.get('busy')} ready={r.get('ready')} id={str(r.get('id', ''))[:12]} "
               f"status={r.get('status', '')} title={r.get('title', '')} time={r.get('time', '')}")
         print("—— 最后一条回复正文 ——")
@@ -1463,7 +1491,7 @@ def main(argv=None) -> int:
 
     if cmd == "stop":
         if len(argv) < 2:
-            print("用法: bridge.py stop <workbuddy|loomy> [--wait 15]")
+            print("用法: bridge.py stop workbuddy [--wait 15]")
             return 1
         _, opt = _parse_flags(argv[1:])
         ag = argv[1]
@@ -1473,7 +1501,7 @@ def main(argv=None) -> int:
 
     if cmd == "interrupt":
         if len(argv) < 3:
-            print("用法: bridge.py interrupt <workbuddy|loomy> \"新消息\" [--wait 15]")
+            print("用法: bridge.py interrupt workbuddy \"新消息\" [--wait 15]")
             return 1
         _, opt = _parse_flags(argv[1:])
         ag = argv[1]
@@ -1484,7 +1512,7 @@ def main(argv=None) -> int:
 
     if cmd == "ask":
         if len(argv) < 3:
-            print("用法: bridge.py ask <workbuddy|loomy> \"消息\" [--timeout 240]")
+            print("用法: bridge.py ask workbuddy \"消息\" [--timeout 240]")
             return 1
         _, opt = _parse_flags(argv[1:])
         ag = argv[1]
@@ -1499,8 +1527,7 @@ def main(argv=None) -> int:
 
     if cmd == "watch":
         pos, opt = _parse_flags(argv[1:])
-        agents = opt.get("agents", "both")
-        agents = ["workbuddy", "loomy"] if agents == "both" else [agents]
+        agents = ["workbuddy"]   # 已剔除 Loomy：watch 只监听 WorkBuddy 页面（--agents 仅兼容旧参数）
         duration = float(opt.get("duration", 0) or 0)
         out_path = opt.get("out")
         as_json = bool(opt.get("json"))
@@ -1543,7 +1570,7 @@ def main(argv=None) -> int:
     if cmd == "report":
         pos, opt = _parse_flags(argv[1:])
         if len(pos) < 2:
-            print("用法: bridge.py report <workbuddy|loomy|-> \"内容\" [--task T…] [--pct 50] [--stage read|parse|write|verify] [--ws <工作区>]")
+            print("用法: bridge.py report <workbuddy|-> \"内容\" [--task T…] [--pct 50] [--stage read|parse|write|verify] [--ws <工作区>]")
             return 1
         ag = "" if pos[0] in ("-", "none") else pos[0]
         ws_arg = str(opt.get("ws", "") or "")
