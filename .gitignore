@@ -4,6 +4,7 @@ __pycache__/
 报告箱/
 guard.log
 *.bak
+*.lock
 
 # 本地一次性调试/发信脚本与消息草稿（不随技能发布）
 /dual-ai-collab/scripts/_*.py
