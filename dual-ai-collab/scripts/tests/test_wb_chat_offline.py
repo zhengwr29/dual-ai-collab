@@ -45,11 +45,13 @@ check("无输入框 → rc=4 ABORT_NO_EDITOR", (not ok) and rc == 4 and tag == "
 ok, rc, tag = wb_chat.guard_decision("圆卷第五轮", True, False, "正弦")
 check("错会话优先于忙/无框", rc == 2 and tag == "ABORT_WRONG_CHAT", (ok, rc, tag))
 
-# 6) 空关键词不校验标题（但仍查 busy/editor）
+# 6) 空/纯空白关键词 → fail-closed 拒绝（v6.0 P0-1：旧断言“空关键词跳过标题校验”已改）
 ok, rc, tag = wb_chat.guard_decision("任意会话", False, True, "")
-check("空关键词跳过标题校验", ok and rc == 0, (ok, rc, tag))
-ok, rc, tag = wb_chat.guard_decision("任意会话", True, True, "")
-check("空关键词仍拦 busy", rc == 3, (ok, rc, tag))
+check("空关键词 fail-closed 拒绝 → rc=1 ABORT_NO_CHAT_GUARD",
+      (not ok) and rc == 1 and tag == "ABORT_NO_CHAT_GUARD", (ok, rc, tag))
+ok, rc, tag = wb_chat.guard_decision("任意会话", True, True, "   ")
+check("纯空白关键词同样拒绝（rc=1，且优先于 busy）",
+      (not ok) and rc == 1 and tag == "ABORT_NO_CHAT_GUARD", (ok, rc, tag))
 
 # 7) 标题含子串即可（顶栏可能带后缀/任务名）
 ok, _, _ = wb_chat.guard_decision("正弦新授课课件审核与共议 — WorkBuddy", False, True, "正弦")

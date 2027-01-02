@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""watch_reply.py 目录守望离线测试（造临时文件，不碰真实智能体）。"""
+"""watch_reply.py 目录守望离线测试（造临时文件，不碰真实智能体）—— v6.0 S18 稳定复扫 + --ext/--exclude"""
 import os
 import subprocess
 import sys
@@ -103,6 +103,79 @@ threading.Thread(target=make_h, daemon=True).start()
 rc, out = run(dH, "--min-size", "10", "--timeout", "4",
               "--interval", "0.2", "--stable-sec", "0.1")
 check("H1 无关键词抓最新文件→0", rc == 0 and "FOUND" in out, out)
+
+# I. --ext 可配置（含 .json/.csv）
+dI = tmp / "I"; dI.mkdir()
+
+
+def make_i():
+    time.sleep(0.4)
+    (dI / "result.json").write_text('{"ok": true, "note": "结果够长够长够长够长"}', encoding="utf-8")
+
+
+threading.Thread(target=make_i, daemon=True).start()
+rc, out = run(dI, "--ext", ".json,.csv", "--min-size", "10", "--timeout", "4",
+              "--interval", "0.2", "--stable-sec", "0.1")
+check("I1 --ext .json,.csv 扫到 json 文件→0", rc == 0 and "FOUND" in out and "result.json" in out, out)
+
+# J. --exclude 排除文件名命中子串的文件
+dJ = tmp / "J"; dJ.mkdir()
+(dJ / "draft_审核.md").write_text("草稿版的审核结论，内容足够长足够长", encoding="utf-8")
+rc, out = run(dJ, "--exclude", "draft,tmp", "--min-size", "10", "--timeout", "0.7",
+              "--interval", "0.2", "--stable-sec", "0.05")
+check("J1 --exclude 命中子串的文件被跳过→2", rc == 2, out)
+
+# K. 稳定复扫：stable_sec 内出现更新的新候选 → 首候选作废，返回新候选（S18）
+dK = tmp / "K"; dK.mkdir()
+
+
+def make_k():
+    time.sleep(0.3)
+    (dK / "a_审核结论.md").write_text("第一版审核结论内容足够长足够长", encoding="utf-8")
+    time.sleep(0.3)
+    (dK / "b_审核结论.md").write_text("第二版审核结论内容足够长足够长", encoding="utf-8")
+
+
+threading.Thread(target=make_k, daemon=True).start()
+rc, out = run(dK, "--min-size", "10", "--timeout", "6",
+              "--interval", "0.15", "--stable-sec", "0.8")
+check("K1 stable_sec 内冒出更新的候选→复扫换候选，返回 b 而非 a",
+      rc == 0 and "b_审核结论.md" in out and "第二版" in out and "第一版" not in out, out)
+
+# L. 稳定复扫：同路径同大小但 stable_sec 内被改写（size 不变、mtime_ns 变）→ 不返回旧内容
+dL = tmp / "L"; dL.mkdir()
+pL = dL / "reply_审核结论.md"
+
+
+def make_l():
+    pL.write_text("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", encoding="utf-8")
+    time.sleep(0.45)
+    pL.write_text("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", encoding="utf-8")
+
+
+threading.Thread(target=make_l, daemon=True).start()
+rc, out = run(dL, "--min-size", "10", "--timeout", "6",
+              "--interval", "0.15", "--stable-sec", "0.8")
+check("L1 同路径同大小改写（mtime_ns 变）→复扫拒绝旧内容，返回改写后文本",
+      rc == 0 and "FOUND" in out and "BBBB" in out and "AAAA" not in out, out)
+
+# M. 稳定复扫：stable_sec 内文件被追加（size 变）→ 等稳定后返回完整内容
+dM = tmp / "M"; dM.mkdir()
+pM = dM / "reply_审核结论.md"
+pM.write_text("前半段审核结论内容……", encoding="utf-8")
+
+
+def make_m():
+    time.sleep(0.45)
+    with open(pM, "a", encoding="utf-8") as fh:
+        fh.write("后半段审核结论内容……")
+
+
+threading.Thread(target=make_m, daemon=True).start()
+rc, out = run(dM, "--min-size", "10", "--timeout", "6",
+              "--interval", "0.15", "--stable-sec", "0.8")
+check("M1 稳定窗内追加写入→等稳定后返回含后半段的完整文本",
+      rc == 0 and "后半段" in out, out)
 
 print(f"\nwatch_reply 测试：{passed} 通过 / {failed} 失败（临时目录：{tmp}）")
 sys.exit(1 if failed else 0)
