@@ -1,4 +1,6 @@
-# 豆包双智能体协同 / 双智能体协作 / 双智能体联动（dual-ai-collab）
+# 豆包双智能体协同 / 双智能体协作 / 双智能体联动（dual-ai-collab-doubao-lead）
+
+> 2027-01-02：原技能名 `dual-ai-collab` 已更名为 `dual-ai-collab-doubao-lead`（豆包主控版）。
 
 > 关键词：双智能体协作、双智能体协同、双智能体联动、豆包控制 WorkBuddy、豆包控制智能体、WorkBuddy 5.14.2 CDP 开启、WorkBuddy 远程调试端口 9223、CDP 后台控制、防串话/防选错对话框、多轮独立评分再比对、多 Agent 协作技能（Windows）、无人值守、防豆包停工、阻塞等待回复。
 
@@ -8,10 +10,10 @@
 
 ## 安装
 
-1. 把本仓库里的 `dual-ai-collab/` 文件夹放到用户技能目录：
+1. 把本仓库里的 `dual-ai-collab-doubao-lead/` 文件夹放到用户技能目录：
 
    ```text
-   <…>\workspace\.user_skills\dual-ai-collab\
+   <…>\workspace\.user_skills\dual-ai-collab-doubao-lead\
    ```
 
 2. 安装 Python 3.9+（纯标准库）。
@@ -25,9 +27,9 @@ WorkBuddy 5.14.2 打包版会剥掉命令行 `--remote-debugging-port` 参数，
 ## 自检
 
 ```powershell
-pwsh -NoProfile -File "dual-ai-collab\scripts\run_all_tests.ps1"
-& python -X utf8 "dual-ai-collab\scripts\bridge.py" status
-& python -X utf8 "dual-ai-collab\scripts\dab.py" doctor
+pwsh -NoProfile -File "dual-ai-collab-doubao-lead\scripts\run_all_tests.ps1"
+& python -X utf8 "dual-ai-collab-doubao-lead\scripts\bridge.py" status
+& python -X utf8 "dual-ai-collab-doubao-lead\scripts\dab.py" doctor
 ```
 
 `run_all_tests.ps1` 跑 `py_compile` + **12 个测试套件**（全绿退出码 0）。
@@ -38,7 +40,7 @@ pwsh -NoProfile -File "dual-ai-collab\scripts\run_all_tests.ps1"
 
 > 用双智能体协同，让 WorkBuddy 做……
 
-两轮独立做同一任务再比对（双评/两轮复核）时，两张任务卡都用 `--to workbuddy`（分别独立任务或独立会话），`dab.py compare` 出分歧清单。详细步骤见 `dual-ai-collab/SKILL.md`，完整命令表与格式见 `dual-ai-collab/references/操作手册.md`。
+两轮独立做同一任务再比对（双评/两轮复核）时，两张任务卡都用 `--to workbuddy`（分别独立任务或独立会话），`dab.py compare` 出分歧清单。详细步骤见 `dual-ai-collab-doubao-lead/SKILL.md`，完整命令表与格式见 `dual-ai-collab-doubao-lead/references/操作手册.md`。
 
 ## 无人值守与防停工
 
@@ -51,9 +53,9 @@ pwsh -NoProfile -File "dual-ai-collab\scripts\run_all_tests.ps1"
 
 ## 目录
 
-- `dual-ai-collab/SKILL.md`：技能入口（五步法、执行与守候方式、返回码、防停工 7.5–7.7、迁移说明）
-- `dual-ai-collab/scripts/`：`dab.py`、`bridge.py`、`wait_file.py`、`watch_reply.py`、`wb_chat.py`、`run_all_tests.ps1` 与 `tests/` 测试套件
-- `dual-ai-collab/references/操作手册.md`：完整命令表、任务卡/DONE/报告格式、多会话安全约定、踩坑记录
+- `dual-ai-collab-doubao-lead/SKILL.md`：技能入口（五步法、执行与守候方式、返回码、防停工 7.5–7.7、迁移说明）
+- `dual-ai-collab-doubao-lead/scripts/`：`dab.py`、`bridge.py`、`wait_file.py`、`watch_reply.py`、`wb_chat.py`、`run_all_tests.ps1` 与 `tests/` 测试套件
+- `dual-ai-collab-doubao-lead/references/操作手册.md`：完整命令表、任务卡/DONE/报告格式、多会话安全约定、踩坑记录
 
 ## 更新记录
 
