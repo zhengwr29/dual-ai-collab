@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""v6.1.0 离线测试：双向消息箱（方案 v2 §7 验收 8 条 + 衔接/版本/文档）。
+"""v6.1.x 离线测试：双向消息箱（方案 v2 §7 验收 8 条 + 衔接/版本/文档 + v6.1.1 会签修复回归）。
 
   A. 消息箱基础：自动建目录/字段 schema/id 唯一/2KB 截断/同 id 幂等/写失败 rc=2/ask 写失败降级
   B. 衔接自动记账：send→assign、push --live→assign（去重/补记）、abort→stop
@@ -13,7 +13,8 @@
   G. 旧工作区无消息箱：读类返回空 rc=0 且不建目录；写类自动建目录；读/写失败码
   H. 游标损坏重置 / offset 越界 / 非行边界 / 轮转后 .1+活动文件回复匹配 / 游标只对活动文件
   I. 衔接：board 消息箱提示行（只读）、wait 待回 ask 提示（不改 rc）、escort --inbox 开关
-  J. 版本 6.1.0 / 文档（SKILL ≤8KB 含新命令词）/ run_all_tests.ps1 登记新套件 / v6.0.1 预检语义
+  J. 版本 6.1.1 / 文档（SKILL ≤8KB 含新命令词）/ run_all_tests.ps1 登记新套件 / v6.0.1 预检语义
+  K. v6.1.1 会签修复回归（D1–D8 / S1–S5，38 项）
 
 跑法：python -X utf8 tests\\test_v6_1_offline.py
 """
