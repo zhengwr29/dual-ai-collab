@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import csv
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -35,12 +36,26 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+try:  # v6.0（P1-4）：单一版本源
+    from version import VERSION_LINE, WB_MIN, WB_TESTED, __version__  # noqa: F401
+except Exception:  # pragma: no cover
+    __version__ = "6.1.0"
+    WB_TESTED = "5.14.3"
+    WB_MIN = "5.14.2"
+    VERSION_LINE = f"dual-ai-collab v{__version__} (WorkBuddy {WB_TESTED} tested, >={WB_MIN})"
+import msgbox  # v6.1：双向消息箱（$ws/消息箱/，append-only 事件账本；仅标准库）
+
 TZ = timezone(timedelta(hours=8))
 AGENT_LABEL = {"workbuddy": "WorkBuddy"}
 DEFAULT_AGENTS = ["workbuddy"]
 # v2 主动报告口：全局报告箱（bridge.py watch 默认监听它）；v4 起任务卡改用「工作区专用报告箱」防串台
 REPORT_FILE = Path(__file__).resolve().parent / "报告箱" / "report.jsonl"
 REPORT_PORT = 18765
+# v6.0（P1-9）：模型切换失败独立返回码（与验收/催办区分，不被 run/escort 当产物缺失去催办）
+RC_MODEL_FAIL = 7
 # v3：任务卡里给智能体指一条“一行命令上报”的路子
 BRIDGE_PATH = Path(__file__).resolve().parent / "bridge.py"
 
@@ -65,6 +80,13 @@ def iso(dt: datetime | None = None) -> str:
 
 def label(agent: str) -> str:
     return AGENT_LABEL.get(agent, agent)
+
+
+def _ver_tuple(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", str(v))[:3]) or (0,)
+    except Exception:  # noqa: BLE001
+        return (0,)
 
 
 def ws_root(ws: str) -> Path:
@@ -292,29 +314,32 @@ CARD_TMPL = """# 任务卡 {tid}
 | 创建时间 | {created} |
 | 截止时间 | {deadline} |
 | 优先级 | {priority} |
+| 模型要求 | {model_req} |
 
 ## 一、任务内容
 {brief}
 
+> 产物路径：`{out_abs}`（{kind_summary}）；完成标记：`{done_abs}`
+
 ## 二、硬性产出（缺一不算完成）
 1. **结果文件**：`{out_abs}`
-   - UTF-8 编码的 CSV（首行为表头）
-   - 表头必须包含：{columns}
-   - 数据行数不少于 {min_rows} 行；主键列「{key}」不得为空、不得重复
+{kind_block}
 2. **完成标记**：`{done_abs}`（JSON，UTF-8）
-   `{{"task": "{tid}", "agent": "{agent}", "status": "ok", "rows": <结果文件数据行数>, "notes": "..."}}`
+   `{{"task": "{tid}", "agent": "{agent}", "status": "ok", "rows": <{rows_label}>, "notes": "..."}}`
    - 无法完成时：`status` 改为 `"blocked"`，并在 `notes` 里写清卡在哪一步、需要什么支持
 3. 产出写完后不要再改；被豆包退回时，按 `tasks/{tid}_退回单_*.md` 修改并重写 DONE 文件
 
 ## 三、禁止事项
 - 只写上面两个文件；不要改动工作区里其他文件，也不要动任何输入文件（只读）
+- 例外：本任务专用报告箱 `{report_abs}` 的进度报告（第四节）是唯一豁免，可以按格式追加，不要写到别的文件里
 - 不要把结果只回复在对话里而不落盘——**没有文件即视为未完成**
 
 ## 四、进度报告（开工必须先报一条；豆包靠它确认你真的开工了）
 **开工第一件事**：报一条 pct=0 的报告；之后每个阶段（read 读输入 / parse 解析 / write 写结果 / verify 自检 / 完成）各报一条。两种方式任选其一：
 1. 往**本任务专用报告箱**追加一行 JSON（UTF-8，**追加**，一行一条，不要覆盖已有内容）：
    - 文件：`{report_abs}`（这个文件只归本任务用，不要写到别的报告文件里）
-   - 格式：`{{"agent": "{agent}", "task": "{tid}", "pct": <0-100 的整数>, "stage": "read|parse|write|verify", "text": "一句话进展或卡点"}}`
+   - 格式：`{{"agent": "{agent}", "task": "{tid}", "pct": <0-100 的整数>, "stage": "read|parse|write|verify|done", "text": "一句话进展或卡点"}}`
+     （pct 必须是 0–100 整数，超出会被夹取、非数字直接报错；stage 只认 read/parse/write/verify/done，非法值直接报错）
    - 开工那条 pct 写 0、stage 写 read，text 写你打算怎么做（一句话）
 2. 或直接运行一行命令（等价于方式 1，推荐）：
    `python "{bridge_abs}" report {agent} "开工：<一句话计划>" --task {tid} --pct 0 --stage read --ws "{ws_abs}"`
@@ -326,6 +351,29 @@ CARD_TMPL = """# 任务卡 {tid}
 ## 五、回执
 除了开工/进度报告，无需另外汇报；豆包按文件自动验收（`dab.py verify`）。回复完一轮但没有写出第二节的产物时，豆包会自动催办。
 """
+
+KIND_LABELS = {"csv": "CSV", "text": "纯文本", "md": "Markdown"}
+
+
+def _card_kind_parts(kind: str, out_abs, cols: list[str], key: str, min_rows: int,
+                     min_bytes: int, expect: list[str]) -> tuple[str, str, str]:
+    """v6.0（P1-2）：按产物类型生成任务卡第二节的验收口径、第一节摘要与 DONE rows 口径。"""
+    if kind == "csv":
+        block = ("   - UTF-8 编码的 CSV（首行为表头）\n"
+                 f"   - 表头必须包含：{'、'.join(cols)}\n"
+                 f"   - 数据行数不少于 {min_rows} 行；主键列「{key}」不得为空、不得重复")
+        summary = f"CSV；表头：{'、'.join(cols)}；主键：{key}；不少于 {min_rows} 行"
+        return block, summary, "结果文件数据行数"
+    klabel = "纯文本文件（text）" if kind == "text" else "Markdown 文件（md）"
+    exp = "、".join(expect) if expect else "（无额外关键字要求，非空即可）"
+    block = (f"   - UTF-8 编码的{klabel}，直接写正文（不要写成二进制或其它编码）\n"
+             f"   - 文件大小不少于 {min_bytes} 字节；非空行数不少于 {min_rows} 行\n"
+             f"   - 内容必须包含：{exp}")
+    summary = f"{KIND_LABELS.get(kind, kind)}；不少于 {min_bytes} 字节；非空行不少于 {min_rows} 行"
+    if expect:
+        summary += f"；必含：{'、'.join(expect)}"
+    return block, summary, "结果文件非空行数"
+
 
 KNOCK_TMPL = """【新任务 {tid}】{title}
 1. 先完整读任务卡：{card_abs}
@@ -353,14 +401,45 @@ def cmd_send(a) -> int:
     if not brief:
         raise DabError("任务说明为空")
 
-    cols = [c.strip() for c in a.columns.split(",") if c.strip()]
-    if not cols:
-        raise DabError("--columns 不能为空，例如 --columns \"密号,得分\"")
-    key = (a.key or "").strip()
-    if not key:
-        raise DabError("--key 必须指定（主键列名，例如 密号）")
-    if key not in cols:
-        raise DabError(f"主键列「{key}」不在 columns {cols} 里")
+    # v6.0（P1-2）：通用产物类型 csv|text|md；--columns/--key 仅 csv 必填；text/md 用 --min-bytes/--expect
+    kind = str(getattr(a, "out_kind", "") or "csv").strip().lower()
+    if kind not in ("csv", "text", "md"):
+        raise DabError(f"--out-kind 只能是 csv / text / md，收到 {kind!r}")
+    cols: list[str] = []
+    key = ""
+    if kind == "csv":
+        cols = [c.strip() for c in str(getattr(a, "columns", "") or "").split(",") if c.strip()]
+        if not cols:
+            raise DabError("--columns 不能为空，例如 --columns \"密号,得分\"（仅 --out-kind csv 必填）")
+        key = (getattr(a, "key", "") or "").strip()
+        if not key:
+            raise DabError("--key 必须指定（主键列名，例如 密号；仅 --out-kind csv 必填）")
+        if key not in cols:
+            raise DabError(f"主键列「{key}」不在 columns {cols} 里")
+    min_rows = int(getattr(a, "min_rows", 1) or 0)
+    min_bytes = int(getattr(a, "min_bytes", 0) or 0)
+    if min_rows < 0:
+        raise DabError("--min-rows 不能为负数")
+    if min_bytes < 0:
+        raise DabError("--min-bytes 不能为负数")
+    raw_expect = getattr(a, "expect", None) or []
+    if isinstance(raw_expect, str):
+        raw_expect = [raw_expect]
+    expect: list[str] = []
+    for x in raw_expect:
+        s = str(x)
+        if s == "":
+            raise DabError("--expect 不能为空字符串（要校验必含内容请给非空子串）")
+        if s not in expect:
+            expect.append(s)
+    # v6.0（P0-1 / P1-9）：send 时把会话关键词与模型要求记进 state/任务卡
+    chat = str(getattr(a, "chat", "") or "").strip()
+    model_req = str(getattr(a, "model", "") or "").strip()
+    if model_req and model_req.lower() != "auto" and len(model_req) > 80:
+        raise DabError("--model 过长（应填模型名称，如 DeepSeek-V4.1-Flash，或 auto）")
+    model_text = ("不指定（沿用当前会话模型）" if not model_req
+                  else ("auto（推送前按「免费/低倍率优先，同倍率 DeepSeek > GLM」实时选型）" if model_req.lower() == "auto"
+                        else model_req))
 
     # v4.5（M-7）：取号 + 写任务卡/派工单 + 登记 state 整体放在同一把 _state_lock 内，
     # 并发 send 不会再出现“同 tid 后写者覆盖先到者任务卡”；冲突检查保留作断言
@@ -392,13 +471,16 @@ def cmd_send(a) -> int:
         card_rel = f"tasks/{tid}.md"
         inbox_rel = f"inbox/{agent}/{tid}.md"
 
+        kind_block, kind_summary, rows_label = _card_kind_parts(
+            kind, out_abs, cols, key, min_rows, min_bytes, expect)
         card = CARD_TMPL.format(
             tid=tid, label=label(agent), agent=agent, created=iso(created),
             deadline=iso(deadline), priority=a.priority, brief=brief,
             out_abs=str(out_abs), done_abs=str(done_abs),
-            columns="、".join(cols), min_rows=a.min_rows, key=key,
+            columns="、".join(cols), min_rows=min_rows, key=key,
+            kind_block=kind_block, kind_summary=kind_summary, rows_label=rows_label,
             report_abs=str(ws_report_file(ws)), report_port=REPORT_PORT, bridge_abs=str(BRIDGE_PATH),
-            ws_abs=str(ws),
+            ws_abs=str(ws), model_req=model_text,
         )
         (ws / card_rel).write_text(card, encoding="utf-8")
 
@@ -420,23 +502,39 @@ def cmd_send(a) -> int:
             "outputs": [{
                 "name": out_name,
                 "path": f"outbox/{agent}/{out_name}",
+                "kind": kind,
                 "required_columns": cols,
-                "min_rows": a.min_rows,
+                "min_rows": min_rows,
                 "key": key,
+                "min_bytes": min_bytes,
+                "expect": list(expect),
             }],
             "done_file": f"outbox/{agent}/{done_name}",
             "attempts": 0,
+            "chat": chat,
+            "model_required": model_req,
             "history": [{"ts": iso(), "event": "dispatched", "note": a.note or ""}],
         }
+        if chat:
+            st["chat"] = chat            # 工作区默认会话关键词（push/escort/run 缺省读取）
+        st.setdefault("last_model", None)  # v6.0（P1-9）：state 顶层保留上次已知模型（老 state 兼容默认 None）
         save_state(ws, st)
     audit(ws, tid=tid, event="dispatched", to=agent, title=a.title)
+    asg_id = _msgbox_assign(ws, tid, a.title, chat, via="send")
 
     print(f"[send] 已建任务 {tid} → {label(agent)}  截止 {iso(deadline)}")
     print(f"  任务卡：{ws / card_rel}")
     print(f"  派工单：{ws / inbox_rel}")
     print(f"  等产出：{out_abs}")
     print(f"  等标记：{done_abs}")
-    print(f"  下一步：dab.py push {ws} {tid} --live   （或手动把派工单内容粘贴给对方）")
+    print(f"  产物类型（--out-kind）：{kind}（{kind_summary}）")
+    if chat:
+        print(f"  会话关键词（--chat）：{chat}")
+    if model_req:
+        print(f"  模型要求（--model）：{model_req}")
+    print(f"  下一步：dab.py push {ws} {tid} --live（+ --chat \"<会话关键词>\"）   （或手动把派工单内容粘贴给对方）")
+    if asg_id:
+        print(f"  消息箱：assign 已记入 to_workbuddy（{asg_id}）")
     return 0
 
 
@@ -560,6 +658,81 @@ def _shot_window(hwnd: int, out_png: Path) -> bool:
         return False
 
 
+# ----------------------------------------------------------------------------- v6.0：会话关键词 / 模型切换透传工具
+def _load_bridge():
+    if str(_HERE) not in sys.path:
+        sys.path.insert(0, str(_HERE))
+    import bridge  # type: ignore
+    return bridge
+
+
+def _resolve_chat(a, st: dict, tid: str = "") -> tuple[str, bool, str]:
+    """v6.0（P0-1）：解析会话标题关键词。优先级：--chat > 任务 chat > state 默认 chat。
+    默认必须显式有值（fail-closed）；没有且未显式 --allow-any-chat → 返回 err（调用方拒绝 rc=3）。"""
+    chat = str(getattr(a, "chat", "") or "").strip()
+    allow_any = bool(getattr(a, "allow_any_chat", False))
+    if not chat:
+        tasks = st.get("tasks") or {}
+        if tid and tid in tasks:
+            chat = str(tasks[tid].get("chat") or "").strip()
+        if not chat:
+            chat = str(st.get("chat") or "").strip()
+    if not chat:
+        if not allow_any:
+            return "", False, ("缺少会话关键词 --chat（fail-closed 拒绝盲发）：请加 --chat \"<会话标题关键词>\"，"
+                               "或先用 dab.py send --chat 写入 state；仅显式 --allow-any-chat 才放行")
+        print("[chat] WARNING: 未提供 --chat 且显式 --allow-any-chat：跳过会话归属校验（仅限人工确认）", flush=True)
+    return chat, allow_any, ""
+
+
+def _bridge_send(agent: str, text: str, expected_chat: str = "", allow_any_chat: bool = False,
+                 bridge_mod=None):
+    """调 bridge.send_text（带 expected_chat 原子闸）；兼容离线测试里以 2 参 (agent, text) 打桩的实现。"""
+    mod = bridge_mod or _load_bridge()
+    fn = mod.send_text
+    try:
+        params = inspect.signature(fn).parameters
+        wide = "expected_chat" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        wide = True
+    if wide:
+        return fn(agent, text, expected_chat=expected_chat, allow_any_chat=allow_any_chat)
+    return fn(agent, text)
+
+
+def _state_last_model(st: dict) -> str:
+    """兼容老 state（缺字段/None/字符串/dict）。"""
+    lm = (st or {}).get("last_model")
+    if isinstance(lm, dict):
+        return str(lm.get("name") or lm.get("to") or "")
+    if isinstance(lm, str):
+        return lm
+    return ""
+
+
+def _record_model(ws, tid: str, info: dict) -> None:
+    """把模型切换结果（from→to）写进 state：任务 model_switched + 顶层 last_model（老 state 自动补字段）。"""
+    if not isinstance(info, dict) or not info.get("to"):
+        return
+    now_s = iso()
+
+    def _fn(fresh: dict):
+        rec = {"ts": now_s, "from": info.get("from", ""), "to": info.get("to", ""),
+               "mode": info.get("mode", ""), "result": info.get("result", ""),
+               "readback": info.get("readback", "")}
+        ft = (fresh.get("tasks") or {}).get(tid)
+        if ft is not None:
+            ft["model_switched"] = rec
+        fresh["last_model"] = {"name": info.get("to", ""), "ts": now_s, "task": tid,
+                               "from": info.get("from", ""), "to": info.get("to", "")}
+        return None
+
+    try:
+        update_state(ws, _fn)
+    except DabError as e:
+        print(f"[model] 写 state 失败（不影响已完成的切换）：{e}")
+
+
 def cmd_push(a) -> int:
     ws = ws_root(a.ws)
     quiet = bool(getattr(a, "quiet", False))   # v4.3（J-3）：run 忙等轮询传 quiet=True，每轮只由 run 打一行等待提示
@@ -569,12 +742,21 @@ def cmd_push(a) -> int:
     if agent not in DEFAULT_AGENTS:
         raise DabError(f"任务 {a.tid} 的派发对象「{agent}」不认识（只支持 {' / '.join(DEFAULT_AGENTS)}）；请作废后重新 send")
     msg = (ws / t["inbox"]).read_text(encoding="utf-8").strip()
+    # v6.0（P0-1 / P1-9）：会话关键词与模型要求
+    chat, allow_any, chat_err = _resolve_chat(a, st, a.tid)
+    model_req = (str(getattr(a, "model", "") or "").strip() or str(t.get("model_required") or "").strip())
     if not quiet:
         print(f"[push] {a.tid} → {label(agent)}")
         print("  —— 敲门语 ——")
         for line in msg.splitlines():
             print("   " + line)
         print("  —— 以上 ——")
+        print(f"[push] 会话关键词：{chat or '(未提供)'}" + ("（--allow-any-chat）" if allow_any and not chat else ""))
+        if model_req:
+            print(f"[push] 模型要求：{model_req}")
+    if a.live and chat_err:
+        print(f"[push] {chat_err}")
+        return 3
 
     # 后台通道：bridge.py（CDP 9223 WorkBuddy）
     try:
@@ -588,14 +770,27 @@ def cmd_push(a) -> int:
     if not quiet or not st_ch["ok"]:
         print(f"[通道] {label(agent)}：{'可用' if st_ch['ok'] else '不可用'} — {st_ch['detail']}")
     if not st_ch["ok"]:
+        # v6.0（P1-1）：首页/加载/弹窗态给出明确恢复指引（首页提示 newchat；绝不杀进程重拉）
+        stg = str(st_ch.get("stage") or "")
+        if stg == "home":
+            print("[push] WorkBuddy 停在首页（无会话输入框，stage=home）→ 请先运行 `python bridge.py newchat workbuddy` 新建任务会话（或在窗口点「新建任务」）再推送")
+        elif stg == "modal":
+            print("[push] 页面有弹窗/遮罩遮挡（stage=modal）→ 请先在 WorkBuddy 窗口关闭弹窗再推送")
+        elif stg == "loading":
+            print("[push] 页面正在加载/切换会话（stage=loading）→ 稍候重试，或运行 `python bridge.py newchat workbuddy` 新建会话")
+        elif stg == "login":
+            print("[push] WorkBuddy 停在登录页 → 请先在窗口扫码/登录后再推送")
         if not a.live:
             # v4.1（G-5）：干跑只探测，不自动拉起——WorkBuddy 是单实例锁，拉起=杀旧进程重启，会打断它正在跑的任务
             print("[干跑] 通道不可用，干跑不自动拉起（要拉起请加 --live，或先跑 bridge.py status）")
             print("  请手动把上面敲门语粘进对方窗口，或检查对方是否停在登录页。")
             return 2
-        # 端口没开就尝试带调试端口拉起
+        # v6.0（P0-2）：ensure_agent 默认 relaunch=False——--live 也不再隐式杀进程拉起；
+        # 端口未开时如实失败并提示人工运行 bridge.py status --repair / guard（显式拉起）
         ok_up, why = bridge.ensure_agent(agent)
-        print(f"[通道] 自动拉起：{'成功' if ok_up else '失败'} — {why}")
+        print(f"[通道] 再确认：{'在线' if ok_up else '仍不可用'} — {why}")
+        if not ok_up:
+            print("[通道] 通道暂不可达（默认不自动杀进程拉起）；可先运行 bridge.py status --repair 或 bridge.py guard 显式恢复")
         st_ch = bridge.check(agent)
         print(f"[通道] 复检：{'可用' if st_ch['ok'] else '不可用'} — {st_ch['detail']}")
     if not st_ch["ok"]:
@@ -624,9 +819,42 @@ def cmd_push(a) -> int:
                 print(f"[push] 查对方忙闲失败：{e}")
                 print("[push] 无法确认对方忙闲，已拒发（避免塞进正在生成的对话）；稍后重试，确要硬发请加 --force")
             return 8
-    ok, detail = bridge.send_text(agent, msg)
+    # v6.0（P0-1 / P1-9）：会话归属原子闸（expected_chat 必填逻辑已在上面校验）；
+    # 有模型要求时用 send_text_with_model 在同一 CDP 连接内「先切模型（原子/回读/日志）再发送」，失败不发送（rc=7）
+    model_info = None
+    if model_req:
+        if not hasattr(bridge, "send_text_with_model"):
+            print(f"[push] 当前 bridge 不支持模型切换（缺 send_text_with_model）→ 模型要求 {model_req!r} 无法执行，未发送")
+            log_event(ws, st, a.tid, "model_switch_failed", "bridge 缺 send_text_with_model")
+            return RC_MODEL_FAIL
+        ok, detail, model_info = bridge.send_text_with_model(
+            agent, msg, expected_chat=chat, allow_any_chat=allow_any,
+            model_required=model_req, allow_paid=bool(getattr(a, "allow_paid_model", False)),
+            ws=str(ws), tid=a.tid)
+        if not ok and "ABORT_MODEL_SWITCH" in detail:
+            print(f"[push] 模型切换失败（rc={RC_MODEL_FAIL}），未发送：{detail}")
+            log_event(ws, st, a.tid, "model_switch_failed", detail)
+            return RC_MODEL_FAIL
+        if model_info and model_info.get("to"):
+            _record_model(ws, a.tid, model_info)
+            print(f"[push] 模型：{model_info.get('from')} → {model_info.get('to')}（{model_info.get('result')}；回读 {model_info.get('readback')}）")
+        # 模型成功但发送失败：保持原返回码语义（2）并保留模型切换记录
+    else:
+        ok, detail = _bridge_send(agent, msg, chat, allow_any, bridge_mod=bridge)
     print(("[完成] " if ok else "[失败] ") + detail)
+    if not ok and "ABORT_WRONG_CHAT" in detail:
+        # 被切窗：不重发、不耗催办次数；返回 3 由调用方等待重试（--chat-strict 在 escort/run 下直接 rc=3 暂停）
+        print("[push] 会话被切走（ABORT_WRONG_CHAT）：未发送、不重发；请确认当前顶栏会话后再试（wb_chat.py list / switch）")
+        log_event(ws, st, a.tid, "push_wrong_chat", detail)
+        return 3
+    if not ok and "ABORT_NO_CHAT_GUARD" in detail:
+        print("[push] 缺少会话关键词（ABORT_NO_CHAT_GUARD）：请加 --chat 或在 send 时用 --chat 写入 state")
+        log_event(ws, st, a.tid, "push_no_chat_guard", detail)
+        return 3
     log_event(ws, st, a.tid, "pushed" if ok else "push_failed", detail)
+    if ok:
+        # v6.1：push --live 成功自动记 assign（同任务已在 send 记过则不重复）
+        _msgbox_assign(ws, a.tid, t.get("title", ""), chat, via="push")
     return 0 if ok else 2
 
 
@@ -655,6 +883,7 @@ def _abort_task(ws: Path, st: dict, t: dict, reason: str, replaced_by: str = "")
     t.clear()
     t.update(box["t"])
     audit(str(ws), tid=tid, event="aborted", note=reason, replaced_by=replaced_by or None)
+    _msgbox_stop(ws, tid, reason, replaced_by=replaced_by, via="abort")
     notice = ws / "tasks" / f"{tid}_作废通知.md"
     notice.write_text(
         f"# 任务作废通知：{tid}\n\n"
@@ -730,6 +959,9 @@ def cmd_revise(a) -> int:
         min_rows=(a.min_rows or out0["min_rows"]), deadline_min=(a.deadline_min or 240),
         priority=(a.priority or old.get("priority") or "普通"),
         note=f"替换 {a.tid}：{reason}", live=False,
+        # v6.0：新任务继承会话关键词与模型要求（显式 --chat / --model 优先）
+        chat=(str(getattr(a, "chat", "") or "").strip() or str(old.get("chat") or "").strip()),
+        model=(str(getattr(a, "model", "") or "").strip() or str(old.get("model_required") or "").strip()),
         _prefer_tid=new_tid, _result=res_revise,
     )
     rc = cmd_send(send_args)
@@ -802,9 +1034,13 @@ def cmd_revise(a) -> int:
         print(("[stop] " if ok_s else "[stop·失败] ") + f"{label(agent)}：{det_s}")
         log_event(str(ws), load_state(ws), new_tid, "old_stopped" if ok_s else "stop_failed", det_s)
 
-    # 6) 推送新派工单
+    # 6) 推送新派工单（v6.0：--chat / --allow-any-chat / --chat-strict 透传给 cmd_push）
     if a.live:
-        return cmd_push(argparse.Namespace(ws=a.ws, tid=new_tid, live=True, force=getattr(a, "force", False)))
+        return cmd_push(argparse.Namespace(
+            ws=a.ws, tid=new_tid, live=True, force=getattr(a, "force", False),
+            chat=getattr(a, "chat", ""), allow_any_chat=getattr(a, "allow_any_chat", False),
+            chat_strict=getattr(a, "chat_strict", False), model="",
+            allow_paid_model=getattr(a, "allow_paid_model", False)))
     print(f"下一步：dab.py push {ws} {new_tid} --live   （或重跑 dab.py revise {ws} {a.tid} … --live）")
     return 0
 
@@ -897,7 +1133,202 @@ def _escort_resume(ws: Path, t: dict) -> str:
             ).format(tid=t["id"], outs=outs, done=ws / t["done_file"])
 
 
+# v6.0（P1-3）：escort 单实例锁（per-task，logs/escort_<tid>.lock；pid+心跳；同 pid 可重入；死 pid 接管）
+_ESCORT_LOCK_DEPTH: dict[str, int] = {}
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断 pid 是否存活（Windows 不用 os.kill(pid,0)：它会 TerminateProcess）。"""
+    try:
+        pid = int(pid)
+    except Exception:  # noqa: BLE001
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                # 拒绝访问(5) 说明进程存在（只是权限不足）；其余按不存在处理
+                return ctypes.get_last_error() == 5
+            try:
+                code = wt.DWORD()
+                if k.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                k.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _escort_lock_write(lp: Path, tid: str) -> None:
+    payload = json.dumps({"pid": os.getpid(), "tid": tid, "ts": iso(),
+                          "heartbeat": round(time.time(), 3)}, ensure_ascii=False)
+    tmp = lp.with_name(lp.name + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, lp)
+    except OSError:
+        try:
+            lp.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _escort_lock_acquire(ws: Path, tid: str):
+    """返回 (lock_path, err)。err 非空=拒绝（存活的异 pid 持有锁）；
+    同 pid 重入放行（深度计数）；死 pid/损坏锁自动接管。"""
+    lp = ws / "logs" / f"escort_{tid}.lock"
+    try:
+        lp.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return None, f"无法创建锁目录 {lp.parent}：{e}"
+    key = str(lp)
+    me = os.getpid()
+    for _attempt in (1, 2):
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, json.dumps({"pid": me, "tid": tid, "ts": iso(),
+                                         "heartbeat": round(time.time(), 3)}, ensure_ascii=False).encode("utf-8"))
+            finally:
+                os.close(fd)
+            _ESCORT_LOCK_DEPTH[key] = _ESCORT_LOCK_DEPTH.get(key, 0) + 1
+            return lp, ""
+        except FileExistsError:
+            pass
+        except OSError as e:
+            return None, f"创建护航锁失败 {lp}：{e}"
+        info = None
+        try:
+            info = json.loads(lp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            info = None
+        pid = 0
+        if isinstance(info, dict):
+            try:
+                pid = int(info.get("pid") or 0)
+            except Exception:  # noqa: BLE001
+                pid = 0
+        if pid == me:
+            # 同 pid：视为已持有 → 可重入（避免 run 内部/同进程嵌套自锁）
+            _ESCORT_LOCK_DEPTH[key] = _ESCORT_LOCK_DEPTH.get(key, 0) + 1
+            _escort_lock_write(lp, tid)
+            return lp, ""
+        if pid > 0 and _pid_alive(pid):
+            hb = info.get("ts", "?") if isinstance(info, dict) else "?"
+            return None, (f"已有另一个护航进程在运行（pid={pid}，{tid}，心跳 {hb}；锁文件 {lp}）→ 拒绝重复护航；"
+                          "请等待它退出，或确认该进程已死后再试（死 pid 会自动接管）")
+        # 死 pid 或锁文件内容损坏 → 接管
+        try:
+            lp.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return None, f"接管过期锁失败 {lp}：{e}"
+    return None, f"获取护航锁失败（并发竞争，稍后重试）：{lp}"
+
+
+def _escort_lock_release(lp) -> None:
+    if lp is None:
+        return
+    key = str(lp)
+    depth = _ESCORT_LOCK_DEPTH.get(key, 0)
+    if depth > 1:
+        _ESCORT_LOCK_DEPTH[key] = depth - 1
+        return
+    _ESCORT_LOCK_DEPTH.pop(key, None)
+    try:
+        if Path(lp).exists():
+            info = json.loads(Path(lp).read_text(encoding="utf-8"))
+            if int(info.get("pid") or 0) == os.getpid():
+                Path(lp).unlink()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _escort_lock_heartbeat(ws: Path, tid: str) -> None:
+    lp = ws / "logs" / f"escort_{tid}.lock"
+    try:
+        if not lp.exists():
+            return
+        info = json.loads(lp.read_text(encoding="utf-8"))
+        if int(info.get("pid") or 0) == os.getpid():
+            _escort_lock_write(lp, tid)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _escort_progress_summary(ws: Path, tid: str, rc: int, t0: float) -> None:
+    """v6.0（P1-5）：escort 退出时打印摘要并追加到 ws/进度.md（只追加，不动其他文件）。"""
+    try:
+        st = load_state(ws)
+        t = (st.get("tasks") or {}).get(tid)
+        if not t:
+            return
+        reps = _task_reports(ws, tid)
+        lr = reps[-1] if reps else {}
+        outs = []
+        for o in (t.get("outputs") or []):
+            p = ws / o["path"]
+            if p.exists():
+                outs.append(f"{o['name']}（{p.stat().st_size} 字节）")
+            else:
+                outs.append(f"{o['name']}（缺）")
+        st_txt = STATUS_TEXT.get(t.get("status"), t.get("status"))
+        lr_txt = (f"pct={lr.get('pct', '-')}"
+                  + (f" 阶段={_report_stage(lr)}" if _report_stage(lr) else "")
+                  + (f" {str(lr.get('text', ''))[:60]}" if lr else ""))
+        print(f"[escort] 摘要：{tid} rc={rc} 状态={st_txt} 用时={int(time.time() - t0)}s "
+              f"最后报告={lr_txt} 产物={', '.join(outs) or '（无）'}", flush=True)
+        pm = ws / "进度.md"
+        with pm.open("a", encoding="utf-8") as f:
+            f.write(f"\n## {iso()} 护航退出 {tid}（rc={rc}，用时 {int(time.time() - t0)} 秒）\n"
+                    f"- 状态：{st_txt}\n"
+                    f"- 最后报告：{lr_txt}\n"
+                    f"- 产物：{', '.join(outs) or '（无）'}\n")
+    except Exception as e:  # noqa: BLE001
+        print(f"[escort] （退出摘要写入失败，忽略）：{e}")
+
+
 def cmd_escort(a) -> int:
+    """v6.0（P1-3）：先取 per-task 独占锁（logs/escort_<tid>.lock），再执行护航主体；退出时释放并写摘要。"""
+    ws = ws_root(a.ws)
+    lp, err = _escort_lock_acquire(ws, a.tid)
+    if err:
+        print(f"[escort] {err}")
+        return 1
+    rc = 2
+    t0 = time.time()
+    try:
+        rc = _cmd_escort_body(a)
+        return rc
+    finally:
+        _escort_progress_summary(ws, a.tid, rc, t0)
+        _escort_lock_release(lp)
+
+
+def _cmd_escort_body(a) -> int:
     """自动护航（v4）：盯 WorkBuddy 每一轮回复结束 → 看 DONE 文件 → 有就自动验收+归档，没有就自动催办。
     v4 修正/增强：
       - 退回后旧 DONE 不再被当“新交卷”（_sync 用 DONE 指纹），【退回待返工】真的发得出去；
@@ -929,6 +1360,13 @@ def cmd_escort(a) -> int:
               f"处理好后让对方重写 DONE 再护航")
         return 5
     agent = t["to"]
+    # v6.0（P0-1）：护航全程透传会话关键词；缺省读 state 里的 chat，都没有则拒绝 rc=3（fail-closed）
+    chat, allow_any, chat_err = _resolve_chat(a, st, a.tid)
+    chat_strict = bool(getattr(a, "chat_strict", False))
+    if chat_err:
+        print(f"[escort] {chat_err}")
+        return 3
+    print(f"[escort] 会话关键词：{chat or '(空，--allow-any-chat 放行)'}  --chat-strict={chat_strict}", flush=True)
     _sync(ws, st, t)
     if agent != "workbuddy":
         print(f"[escort] 自动护航目前只支持 WorkBuddy（结构化读回复）；{label(agent)} 请用 dab.py wait --auto")
@@ -947,6 +1385,11 @@ def cmd_escort(a) -> int:
         else:
             return 2
     else:
+        if ag_st.get("editor") is False:
+            # v6.0（P1-1）：首轮观测无 editor（首页/弹窗/加载中）立即 rc=2 并给恢复指引
+            print("[escort] 首轮观测无输入框（editor 不存在，可能停在首页/弹窗/加载中）→ 立即退出 rc=2；"
+                  "恢复：请运行 `python bridge.py newchat workbuddy` 新建任务会话（或关闭弹窗/稍候重试）后再护航", flush=True)
+            return 2
         if not ag_st.get("busy") and bridge.wb_reply_ready(ag_st):
             base_id = bridge._wb_last_id(ag_st)
         print(f"[escort] 护航 {t['id']} → {label(agent)}：起始回复卡片 id={base_id or '无'}；每 {a.interval} 秒看一次，最长 {int(a.timeout)} 秒，最多催办 {a.max_nudges} 次", flush=True)
@@ -973,7 +1416,24 @@ def cmd_escort(a) -> int:
     warned_time = False
     warned_deadline = False
     skip_next_nudge = False
+    wrongchat_warned = False     # v6.0：被切窗（ABORT_WRONG_CHAT）只告警一次，不重发、不耗 nudges，等会话切回再试
+    retry_msg = ""               # v6.0：被切窗时暂缓的通知正文（催办/续跑），会话恢复后补发
+    retry_kind = ""              # "nudge" / "resume"
+    inbox_last = None            # v6.1（--inbox）：上一次提示的消息箱摘要（只在变化时打印一行）
     while time.time() - t0 < a.timeout:
+        _escort_lock_heartbeat(ws, a.tid)   # v6.0（P1-3）：每轮刷新锁心跳（pid+heartbeat）
+        if bool(getattr(a, "inbox", False)):
+            # v6.1：只增 [inbox] 提示行（只读，不自动消费/答复，不改既有输出与返回码）
+            try:
+                mb_e = msgbox.digest(ws, task=a.tid)
+                key_mb = (mb_e.get("unread", 0), mb_e.get("pending_ask", 0),
+                          mb_e.get("unacked", 0), mb_e.get("urgent", 0))
+                if mb_e.get("box") and key_mb != inbox_last:
+                    inbox_last = key_mb
+                    print(f"[escort] [inbox] 待回 ask {mb_e['pending_ask']} ｜ 未回执 {mb_e['unacked']} ｜ "
+                          f"URGENT {mb_e['urgent']}（只提示，不自动消费/答复）", flush=True)
+            except Exception:  # noqa: BLE001
+                pass
         st = load_state(ws)
         t = get_task(st, a.tid)
         if t["status"] == "aborted":
@@ -1028,18 +1488,57 @@ def cmd_escort(a) -> int:
                 if nudges >= a.max_nudges:
                     print("[escort] 催办次数已用完，退出（请看板/人工介入）")
                     return 4
-                seen.add(rkey)
                 rp = ws / "tasks" / (a.tid + f"_退回单_{t.get('attempts')}.md")
                 msg = (f"【退回待返工】任务 {a.tid} 验收没通过（第 {t.get('attempts')} 次），退回单：{rp}\n"
                        f"任务卡：{ws / t.get('card', 'tasks/' + a.tid + '.md')}\n"
                        "请按退回单逐条改完，重新写 DONE 文件后回复。")
-                ok, det = bridge.send_text("workbuddy", msg)
+                ok, det = _bridge_send("workbuddy", msg, chat, allow_any, bridge_mod=bridge)
+                if not ok and "ABORT_WRONG_CHAT" in det:
+                    # v6.0：被切窗 → 不记 seen、不加 nudges、不重发；strict 下直接 rc=3 暂停
+                    if chat_strict:
+                        print(f"[escort] 会话被切走（ABORT_WRONG_CHAT）→ --chat-strict：暂停退出 rc=3：{det}", flush=True)
+                        return 3
+                    if not wrongchat_warned:
+                        wrongchat_warned = True
+                        print(f"[escort] ⚠ 会话被切走（ABORT_WRONG_CHAT）：退回通知未发、不耗催办次数，等待会话切回后重试：{det}", flush=True)
+                    time.sleep(a.interval)
+                    continue
+                seen.add(rkey)
                 nudges += 1
                 print(f"[escort] 已发退回催办（第 {nudges}/{a.max_nudges} 次）：{'成功' if ok else '失败'} — {det}", flush=True)
                 if not ok:
                     return 2
                 time.sleep(a.interval)
                 continue
+        # v6.0（P0-1）：被切窗时暂缓的通知（催办/续跑）——会话恢复后补发；不重发原文、不耗 nudges
+        if retry_msg:
+            ok_r, det_r = _bridge_send("workbuddy", retry_msg, chat, allow_any, bridge_mod=bridge)
+            if ok_r:
+                nudges += 1
+                print(f"[escort] 会话已恢复，补发{'续跑指令' if retry_kind == 'resume' else '催办'}成功（第 {nudges}/{a.max_nudges} 次）", flush=True)
+                retry_msg = ""
+                if retry_kind == "resume":
+                    skip_next_nudge = True
+                    stuck_key = None
+                    stuck_warned = False
+                retry_kind = ""
+            elif "ABORT_WRONG_CHAT" in det_r:
+                if chat_strict:
+                    print(f"[escort] 会话被切走（ABORT_WRONG_CHAT）→ --chat-strict：暂停退出 rc=3：{det_r}", flush=True)
+                    return 3
+                if not wrongchat_warned:
+                    wrongchat_warned = True
+                    print(f"[escort] ⚠ 会话仍未切回（ABORT_WRONG_CHAT）：通知暂缓、不耗催办次数，继续等待重试：{det_r}", flush=True)
+                time.sleep(a.interval)
+                continue
+            elif "ABORT_BUSY" in det_r or "ABORT_NO_EDITOR" in det_r:
+                time.sleep(a.interval)   # 对方又忙/页面未就绪：不耗 nudges，等下一轮再补发
+                continue
+            else:
+                print(f"[escort] 补发通知失败：{det_r}", flush=True)
+                retry_msg = ""
+                retry_kind = ""
+                return 2
         # 看有没有新的回复卡片（结构化）
         try:
             ag_st = bridge.get_state("workbuddy")
@@ -1087,7 +1586,20 @@ def cmd_escort(a) -> int:
                         if nudges >= a.max_nudges:
                             print("[escort] 催办次数已用完，退出（请人工介入）", flush=True)
                             return 4
-                        ok_m, det_m = bridge.send_text("workbuddy", _escort_resume(ws, t))
+                        msg_r = _escort_resume(ws, t)
+                        ok_m, det_m = _bridge_send("workbuddy", msg_r, chat, allow_any, bridge_mod=bridge)
+                        if not ok_m and "ABORT_WRONG_CHAT" in det_m:
+                            # v6.0：被切窗 → 不发、不耗 nudges；暂存待会话恢复后补发
+                            if chat_strict:
+                                print(f"[escort] 会话被切走（ABORT_WRONG_CHAT）→ --chat-strict：暂停退出 rc=3：{det_m}", flush=True)
+                                return 3
+                            if not wrongchat_warned:
+                                wrongchat_warned = True
+                                print(f"[escort] ⚠ 会话被切走（ABORT_WRONG_CHAT）：续跑指令未发、不耗催办次数，等待会话切回后重试：{det_m}", flush=True)
+                            retry_msg = msg_r
+                            retry_kind = "resume"
+                            time.sleep(a.interval)
+                            continue
                         nudges += 1
                         print(f"[escort] 已发续跑指令（第 {nudges}/{a.max_nudges} 次）：{'成功' if ok_m else '失败'} — {det_m}", flush=True)
                         if not ok_m:
@@ -1130,11 +1642,23 @@ def cmd_escort(a) -> int:
                 print("[escort] 催办次数已用完仍没看到 DONE，退出（请人工介入）", flush=True)
                 return 4
             else:
-                ok, det = bridge.send_text("workbuddy", _escort_nudge(ws, t))
-                nudges += 1
-                print(f"[escort] 没看到任务产物 → 已发催办（第 {nudges}/{a.max_nudges} 次）：{'成功' if ok else '失败'} — {det}", flush=True)
-                if not ok:
-                    return 2
+                msg_n = _escort_nudge(ws, t)
+                ok, det = _bridge_send("workbuddy", msg_n, chat, allow_any, bridge_mod=bridge)
+                if not ok and "ABORT_WRONG_CHAT" in det:
+                    # v6.0：被切窗 → 催办未发、不耗 nudges；暂存待会话恢复后补发（该回复卡片已记为 seen）
+                    if chat_strict:
+                        print(f"[escort] 会话被切走（ABORT_WRONG_CHAT）→ --chat-strict：暂停退出 rc=3：{det}", flush=True)
+                        return 3
+                    if not wrongchat_warned:
+                        wrongchat_warned = True
+                        print(f"[escort] ⚠ 会话被切走（ABORT_WRONG_CHAT）：催办未发、不耗催办次数，等待会话切回后重试：{det}", flush=True)
+                    retry_msg = msg_n
+                    retry_kind = "nudge"
+                else:
+                    nudges += 1
+                    print(f"[escort] 没看到任务产物 → 已发催办（第 {nudges}/{a.max_nudges} 次）：{'成功' if ok else '失败'} — {det}", flush=True)
+                    if not ok:
+                        return 2
         # v4：超时 / 截止提醒（各一次）
         if not warned_time and (time.time() - t0) >= a.timeout * 0.8:
             warned_time = True
@@ -1251,14 +1775,139 @@ def cmd_status(a) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- board（v6.0 P1-5 实时合成看板）
+BOARD_NEXT = {
+    "dispatched": "push --live 推送派工单（或等对方接单）",
+    "acked": "等待对方交卷；建议 dab.py escort 护航（自动催办/验收）",
+    "done_pending_verify": "dab.py verify 验收（通过后 collect）",
+    "passed": "dab.py collect 归档",
+    "returned": "等对方按退回单返工并重写 DONE（可用 escort 催办）",
+    "blocked": "人工介入：按阻塞说明补齐后让对方重写 DONE 再 verify",
+    "collected": "已归档：可 compare 或进入下一任务",
+    "aborted": "无需操作（已作废）",
+}
+
+
+def _parse_any_ts(v):
+    s = str(v or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:  # noqa: BLE001
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt).timestamp()
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def cmd_board(a) -> int:
+    """v6.0（P1-5）：实时合成任务看板（不新增状态文件、不连 CDP）。
+    任务 → 状态 → 最后报告 pct/stage/距今 → DONE/产物 → 建议下一步；报告停滞超阈值标 [红]。
+    last_model 只读 state 缓存（老 state 兼容）。"""
+    ws_arg = str(getattr(a, "ws_flag", "") or getattr(a, "ws", "") or "").strip()
+    if not ws_arg:
+        raise DabError("board 需要工作区：dab.py board <ws> 或 dab.py board --ws <ws>")
+    ws = ws_root(ws_arg)
+    stale_sec = float(getattr(a, "stale_sec", 180.0) or 0)
+    as_json = bool(getattr(a, "json", False))
+    st = load_state(ws)
+    for t0_ in st["tasks"].values():
+        _sync(ws, st, t0_)
+    st = load_state(ws)
+    last_model = _state_last_model(st)
+    now_ts = time.time()
+    rows = []
+    for tid in sorted(st["tasks"]):
+        t = st["tasks"][tid]
+        status = str(t.get("status") or "")
+        reps = _task_reports(ws, tid)
+        lr = reps[-1] if reps else None
+        age = None
+        if lr is not None:
+            ts = _parse_any_ts(lr.get("ts"))
+            if ts is not None:
+                age = max(0, int(now_ts - ts))
+        stale = bool(stale_sec > 0 and status not in ("collected", "aborted")
+                     and lr is not None and age is not None and age >= stale_sec)
+        done_p = (ws / t["done_file"]) if t.get("done_file") else None
+        done_exists = bool(done_p and done_p.exists())
+        done_status = ""
+        if done_exists:
+            try:
+                dj = json.loads(done_p.read_text(encoding="utf-8-sig"))
+                done_status = str(dj.get("status") or "")
+            except Exception:  # noqa: BLE001
+                done_status = "无法解析"
+        outs = t.get("outputs") or []
+        out_total = len(outs)
+        out_have = sum(1 for o in outs if (ws / o["path"]).exists())
+        out_txt = f"{out_have}/{out_total} 有" if out_total else "无产出要求"
+        nxt = BOARD_NEXT.get(status, "人工检查任务状态与文件")
+        if stale:
+            nxt = "⚠ 报告停滞：检查对方是否卡住（可 dab.py escort 观察 / 人工查看窗口）；" + nxt
+        mark = "[红] ⚠ 报告停滞" if stale else ""
+        rows.append({
+            "task": tid, "title": t.get("title", ""), "to": t.get("to", ""),
+            "status": status, "status_text": STATUS_TEXT.get(status, status),
+            "last_report": ({"pct": lr.get("pct"), "stage": _report_stage(lr),
+                             "text": str(lr.get("text", ""))[:80], "ts": lr.get("ts"),
+                             "age_sec": age} if lr else None),
+            "stale": stale, "stale_age_sec": (age if stale else None), "mark": mark,
+            "done": done_exists, "done_status": done_status,
+            "outputs": {"have": out_have, "total": out_total, "text": out_txt},
+            "next": nxt, "last_model": last_model or "",
+        })
+    # v6.1：消息箱提示（只读：不创建目录、不消费、不推进游标）
+    mb = msgbox.digest(ws)
+    if as_json:
+        print(json.dumps({"ws": str(ws), "generated_at": iso(), "stale_sec": stale_sec,
+                          "last_model": last_model or "", "msgbox": mb, "tasks": rows},
+                         ensure_ascii=False, indent=2))
+        return 0
+    print(f"[board] 工作区：{ws}  时间：{iso()}  报告停滞阈值：{int(stale_sec)}s  "
+          f"上次模型（state 缓存）：{last_model or '（未记录）'}")
+    if mb.get("box"):
+        print(f"[board] 消息箱：未读 {mb['unread']}（待回 ask {mb['pending_ask']} / 未回执 {mb['unacked']}）"
+              f"｜ URGENT {mb['urgent']}（只读提示：inbox 查看，--ack 回执）")
+    if not rows:
+        print("[board] 暂无任务")
+        return 0
+    for r in rows:
+        lr = r["last_report"]
+        if lr:
+            rep = (f"pct={lr['pct'] if lr['pct'] is not None else '-'}"
+                   f"/{lr['stage'] or '-'} 距今={lr['age_sec'] if lr['age_sec'] is not None else '?'}s")
+            if lr.get("text"):
+                rep += f" {lr['text']}"
+        else:
+            rep = "（无进度报告）"
+        done_txt = ("有" if r["done"] else "无") + (f"({r['done_status']})" if r["done_status"] else "")
+        print(f"- {r['task']} | {r['title'][:24]} | {r['status_text']} | 最后报告：{rep} | "
+              f"DONE：{done_txt} | 产物：{r['outputs']['text']} | 标记：{r['mark'] or '-'} | 建议：{r['next']}")
+    return 0
+
+
 # ----------------------------------------------------------------------------- wait
 def cmd_wait(a) -> int:
     ws = ws_root(a.ws)
     t0 = time.time()
+    last_ask_n = 0   # v6.1：消息箱待回 ask 提示（只提示，不改 rc/不消费）
     while True:
         st = load_state(ws)
         t = get_task(st, a.tid)
         _sync(ws, st, t)
+        try:
+            mb_w = msgbox.digest(ws, task=a.tid)
+            if mb_w.get("pending_ask", 0) > last_ask_n:
+                last_ask_n = mb_w["pending_ask"]
+                print(f"[wait] 提示：消息箱有 {last_ask_n} 条待回 ask（任务 {a.tid}）；"
+                      f"处理：dab.py inbox {ws} --unread（或 answer）", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
         if t["status"] == "done_pending_verify":
             print(f"[wait] {a.tid} 已交卷（用时 {int(time.time() - t0)} 秒）")
             break
@@ -1282,6 +1931,8 @@ def cmd_wait(a) -> int:
             return 3
         if time.time() - t0 > a.timeout:
             print(f"[wait] 等待超时（{a.timeout} 秒），{a.tid} 状态：{STATUS_TEXT.get(t['status'], t['status'])}")
+            if last_ask_n:
+                print(f"[wait] 提示：仍有 {last_ask_n} 条待回 ask 未处理（dab.py inbox {ws} --unread）")
             return 2
         time.sleep(a.interval)
     if a.auto:
@@ -1308,7 +1959,551 @@ def cmd_wait(a) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- v6.1 双向消息箱（check/say/ask/inbox/answer/notify）
+def _msgbox_assign(ws, tid: str, title: str = "", chat: str = "", via: str = "send") -> str:
+    """v6.1：send 与 push --live 成功后向 to_workbuddy 自动记一条 assign（同任务已有则不重复）。"""
+    try:
+        for m in msgbox.all_msgs(ws, "to_workbuddy"):
+            if m.get("type") == "assign" and m.get("task") == tid:
+                msgbox.audit(ws, "assign_exists", task=tid, msg_id=m.get("id", ""), via=via)
+                return ""
+        text = f"派发任务 {tid}：{title}" + (f"（会话：{chat}）" if chat else "")
+        res = msgbox.append(ws, msgbox.make_msg("doubao", tid, "assign", text, meta={"via": via, "chat": chat}))
+        return str(res["msg"].get("id", ""))
+    except Exception as e:  # noqa: BLE001
+        msgbox.audit(ws, "assign_write_failed", task=tid, via=via, error=f"{type(e).__name__}: {e}")
+        return ""
+
+
+def _msgbox_stop(ws, tid: str, reason: str, replaced_by: str = "", via: str = "abort") -> str:
+    """v6.1：作废/叫停时向 to_workbuddy 追加 stop 记录（失败不影响主流程）。"""
+    try:
+        meta = {"via": via}
+        if replaced_by:
+            meta["replaced_by"] = replaced_by
+        text = f"叫停/作废 {tid}：{reason}" + (f"（改按 {replaced_by}）" if replaced_by else "")
+        res = msgbox.append(ws, msgbox.make_msg("doubao", tid, "stop", text, urgency="urgent", meta=meta))
+        return str(res["msg"].get("id", ""))
+    except Exception as e:  # noqa: BLE001
+        msgbox.audit(ws, "stop_write_failed", task=tid, error=f"{type(e).__name__}: {e}")
+        return ""
+
+
+def _resolve_chat_live(st: dict, tid: str, a) -> tuple[str, bool, str]:
+    """v6.1：--live 统一会话解析：state 任务 chat → 显式 --chat；都空则 rc=3（仅 --allow-any-chat 放行并 WARNING）。"""
+    tasks = (st or {}).get("tasks") or {}
+    chat = ""
+    if tid and tid in tasks:
+        chat = str((tasks.get(tid) or {}).get("chat") or "").strip()
+    if not chat:
+        chat = str(getattr(a, "chat", "") or "").strip()
+    allow_any = bool(getattr(a, "allow_any_chat", False))
+    if not chat:
+        if not allow_any:
+            return "", False, ("缺少会话关键词 --chat（fail-closed 拒绝盲发）：任务/state chat 与 --chat 均为空；"
+                               "仅显式 --allow-any-chat 才放行")
+        print("[live] WARNING: 无会话关键词且显式 --allow-any-chat：跳过会话归属校验（仅限人工确认）", flush=True)
+    return chat, allow_any, ""
+
+
+def _live_send(ws, st: dict, tid: str, text: str, a) -> tuple[int, str]:
+    """v6.1：统一 --live 投递（经 _bridge_send 原子闸）。rc：0 成功 / 3 缺 chat 或被切窗拒发 / 2 其他失败。"""
+    chat, allow_any, err = _resolve_chat_live(st, tid, a)
+    if err:
+        print(f"[live] {err}")
+        return 3, err
+    try:
+        bridge = _load_bridge()
+    except Exception as e:  # noqa: BLE001
+        det = f"载入后台通道 bridge.py 失败：{e}"
+        print(f"[live] {det}")
+        return 2, det
+    try:
+        ok, det = _bridge_send("workbuddy", text, chat, allow_any, bridge_mod=bridge)
+    except Exception as e:  # noqa: BLE001
+        ok, det = False, f"{type(e).__name__}: {e}"
+    det = str(det or "")
+    print(("[live] 已投递：" if ok else "[live·失败] ") + det, flush=True)
+    if ok:
+        return 0, det
+    if "ABORT_WRONG_CHAT" in det or "ABORT_NO_CHAT_GUARD" in det:
+        if bool(getattr(a, "chat_strict", False)):
+            print("[live] --chat-strict：遇切窗/缺会话不重试，直接 rc=3 暂停")
+        return 3, det
+    return 2, det
+
+
+def _msg_line(m: dict, status: str = "") -> str:
+    parts = [f"[{m.get('type', '')}] {m.get('id', '')}", f"task={m.get('task', '')}",
+             f"from={m.get('from', '')}", f"urgency={m.get('urgency', '')}", f"ts={m.get('ts', '')}"]
+    if status:
+        parts.append(f"status={status}")
+    if m.get("reply_to"):
+        parts.append(f"reply_to={m.get('reply_to')}")
+    if m.get("type") == "ask":
+        if m.get("options"):
+            parts.append("options=" + "/".join(str(x) for x in m.get("options")))
+        if m.get("default"):
+            parts.append(f"default={m.get('default')}")
+        if m.get("deadline"):
+            parts.append(f"deadline={m.get('deadline')}")
+    txt = str(m.get("text", "")).replace("\n", " ")[:160]
+    return "- " + " ".join(parts) + " :: " + txt
+
+
+def cmd_check(a) -> int:
+    """v6.1：WorkBuddy 查收 to_workbuddy 未读（默认只读；--ack 才写 receipt 并推进 workbuddy 游标）。
+    旧工作区无消息箱 → 空结果 rc=0（不创建目录）。"""
+    ws = ws_root(a.ws)
+    task = str(getattr(a, "task", "") or "").strip()
+    allow_other = bool(getattr(a, "allow_other_task", False))
+    if allow_other:
+        msgbox.audit(ws, "allow_other_task", cmd="check", task=task)
+    msgbox.scan_late_answers(ws)
+    items = msgbox.unread(ws, "to_workbuddy", task=task, allow_other_task=allow_other)
+    acked = 0
+    cur = None
+    if getattr(a, "ack", False) and items and msgbox.box_exists(ws):
+        for m in items:
+            if msgbox.write_receipt(ws, "workbuddy", m):
+                acked += 1
+        cur = msgbox.advance_cursor(ws, "workbuddy")
+    if getattr(a, "json", False):
+        print(json.dumps({"ws": str(ws), "task": task, "box": msgbox.box_exists(ws),
+                          "count": len(items), "messages": items, "acked": acked, "cursor": cur},
+                         ensure_ascii=False))
+        return 0
+    if not msgbox.box_exists(ws):
+        print("[check] 无消息箱（旧工作区）：无未读消息（0 条）")
+        return 0
+    if not items:
+        print("[check] 无未读消息（0 条）")
+    else:
+        print(f"[check] 未读 {len(items)} 条" + (f"（task={task}）" if task else ""))
+        for m in items:
+            print(_msg_line(m, str(m.get("status", ""))))
+    if getattr(a, "ack", False):
+        print(f"[check] 已回执 {acked} 条；workbuddy 游标 offset={(cur or {}).get('offset', '（未推进）')}")
+    return 0
+
+
+def cmd_say(a) -> int:
+    """v6.1：WorkBuddy 写一条消息到 to_doubao（risk/blocked/done/note/ping）。"""
+    ws = ws_root(a.ws)
+    tid = str(getattr(a, "task", "") or "").strip()
+    mtype = str(getattr(a, "type", "") or "").strip().lower()
+    text = str(getattr(a, "text", "") or "").strip()
+    urg = str(getattr(a, "urgency", "") or "normal").strip().lower()
+    if not tid:
+        raise DabError("say 需要 --task <任务号>")
+    if mtype not in ("risk", "blocked", "done", "note", "ping"):
+        raise DabError("say --type 只能是 risk / blocked / done / note / ping（ask 用 ask 子命令）")
+    if not text:
+        raise DabError("say 需要非空 --text")
+    if urg not in msgbox.URGENCY:
+        raise DabError(f"--urgency 只能是 {' / '.join(msgbox.URGENCY)}")
+    try:
+        res = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, mtype, text, urgency=urg))
+    except ValueError as e:
+        print(f"[say] {e}")
+        return 1
+    except Exception as e:  # noqa: BLE001
+        print(f"[say] 写入消息箱失败：{e}")
+        return 2
+    msg = res["msg"]
+    print(f"[say] 已写入 {msg.get('id')} → to_doubao（type={mtype} task={tid} urgency={msg.get('urgency')}）")
+    if res.get("truncated"):
+        print("[say] 提示：正文超过 2KB 已截断")
+    return 0
+
+
+def cmd_ask(a) -> int:
+    """v6.1：WorkBuddy 向豆包提问并阻塞等答。
+    stdout 只输出 JSON：{ask_id, answered, used_default, answer_text}。
+    rc=0 已答或按默认继续；rc=3 超时阻塞（写 blocked DONE + 向 to_doubao 追加 timeout）；rc=1 参数/限额错。"""
+    ws = ws_root(a.ws)
+    tid = str(getattr(a, "task", "") or "").strip()
+    if not tid:
+        raise DabError("ask 需要 --task <任务号>")
+    text = str(getattr(a, "text", "") or "").strip()
+    if not text:
+        raise DabError("ask 需要非空 --text")
+    default_raw = str(getattr(a, "default", "") or "").strip()
+    dl = default_raw.lower()
+    on_to = str(getattr(a, "on_timeout", "") or "").strip().lower()
+    if on_to and on_to not in ("continue", "blocked"):
+        raise DabError("--on-timeout 只能是 continue / blocked")
+    if not on_to:
+        if dl == "blocked":
+            on_to = "blocked"
+        elif default_raw:
+            on_to = "continue"
+    if not on_to:
+        raise DabError("ask 需要 --default <值|continue|blocked>（仅 --on-timeout blocked 时可省略）")
+    if on_to == "continue" and not default_raw:
+        raise DabError("--on-timeout continue 需要 --default <值|continue>（否则超时无默认可依）")
+    raw_to = getattr(a, "timeout", None)
+    timeout = 90.0 if raw_to is None else float(raw_to)
+    if timeout < 0:
+        raise DabError("--timeout 不能为负数")
+    if timeout > 600:
+        raise DabError("--timeout 超过硬上限 600 秒（参数错 rc=1）")
+    urg = str(getattr(a, "urgency", "") or "normal").strip().lower()
+    if urg not in msgbox.URGENCY:
+        raise DabError(f"--urgency 只能是 {' / '.join(msgbox.URGENCY)}")
+    options = [x.strip() for x in str(getattr(a, "options", "") or "").split("|") if x.strip()]
+    st = load_state(ws)
+    t = get_task(st, tid)
+    if t.get("status") in ("aborted", "collected"):
+        raise DabError(f"任务 {tid} 状态为「{STATUS_TEXT.get(t['status'], t['status'])}」，不能 ask")
+    used = msgbox.ask_count(ws, tid)
+    if used >= msgbox.ASK_LIMIT_PER_TASK:
+        msgbox.audit(ws, "ask_limit_exceeded", task=tid, count=used, limit=msgbox.ASK_LIMIT_PER_TASK)
+        print(f"[ask] 任务 {tid} 已提问 {used} 次，达到每任务上限 {msgbox.ASK_LIMIT_PER_TASK} 次 → 改走 say/默认/人工确认")
+        return 1
+    deadline_iso = (now() + timedelta(seconds=timeout)).isoformat(timespec="seconds")
+    ask = msgbox.make_msg("workbuddy", tid, "ask", text, urgency=urg, options=options,
+                          default=default_raw, deadline=deadline_iso,
+                          meta={"on_timeout": on_to, "timeout_sec": timeout})
+    try:
+        res = msgbox.append(ws, ask)
+    except Exception as e:  # noqa: BLE001
+        # 写失败：自动按 default continue 继续，不阻塞任务（审计注明）
+        fb = "" if dl == "continue" else default_raw
+        msgbox.audit(ws, "ask_write_failed", task=tid, error=f"{type(e).__name__}: {e}",
+                     on_timeout=on_to, fallback="continue", fallback_answer=fb)
+        print(f"[ask] WARNING: 写入消息箱失败（{e}）→ 自动按 default continue 继续", file=sys.stderr)
+        print(json.dumps({"ask_id": "", "answered": False, "used_default": True,
+                          "answer_text": fb, "fallback": True}, ensure_ascii=False))
+        return 0
+    ask_id = str(res["msg"].get("id", ""))
+    end = time.monotonic() + timeout
+    ans = None
+    closed = None
+    while True:
+        ans = msgbox.find_answer(ws, ask_id)
+        if ans is not None:
+            break
+        closed = msgbox.find_close(ws, ask_id)
+        if closed is not None:
+            break
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.2, max(0.02, left)))
+    if ans is not None:
+        out = {"ask_id": ask_id, "answered": True, "used_default": False,
+               "answer_text": str(ans.get("text", ""))}
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if closed is not None:
+        msgbox.audit(ws, "ask_closed", msg_id=ask_id, task=tid)
+        print(json.dumps({"ask_id": ask_id, "answered": False, "used_default": True,
+                          "answer_text": "", "closed": True}, ensure_ascii=False))
+        return 0
+    if on_to == "continue":
+        val = "" if dl == "continue" else default_raw
+        msgbox.append_quiet(ws, msgbox.make_msg(
+            "workbuddy", tid, "timeout",
+            f"ask 超时（{timeout:g}s）→ 按默认继续：{val or 'continue'}",
+            reply_to=ask_id, urgency="info",
+            meta={"on_timeout": "continue", "used_default": True, "default": val}))
+        msgbox.audit(ws, "timeout", msg_id=ask_id, task=tid, on_timeout="continue",
+                     used_default=True, default=val)
+        print(json.dumps({"ask_id": ask_id, "answered": False, "used_default": True,
+                          "answer_text": val}, ensure_ascii=False))
+        return 0
+    # on_to == "blocked"：追加 timeout + 写 blocked DONE（已有 done/passed 的 DONE 不覆盖）+ rc=3
+    msgbox.append_quiet(ws, msgbox.make_msg(
+        "workbuddy", tid, "timeout", f"ask 超时（{timeout:g}s）→ 阻塞待人工：{text[:120]}",
+        reply_to=ask_id, urgency="urgent",
+        meta={"on_timeout": "blocked", "used_default": False}))
+    done_rel = t.get("done_file") or f"outbox/{t.get('to', 'workbuddy')}/{tid}_DONE.json"
+    done_p = ws / done_rel
+    wrote_done = False
+    skip = False
+    if done_p.exists():
+        try:
+            old = json.loads(done_p.read_text(encoding="utf-8-sig"))
+            skip = str((old or {}).get("status", "")).strip().lower() in ("done", "ok", "passed", "completed")
+        except Exception:  # noqa: BLE001
+            skip = False
+    if not skip:
+        done_obj = {
+            "task": tid, "agent": t.get("to", "workbuddy"), "status": "blocked", "rows": 0,
+            "notes": f"ask 超时未答，按 blocked 阻塞：{ask_id} — {text[:200]}",
+            "ask_id": ask_id, "ask_text": text[:500], "options": options,
+            "created_at": iso(),
+        }
+        try:
+            _atomic_write_text(done_p, json.dumps(done_obj, ensure_ascii=False, indent=2) + "\n")
+            wrote_done = True
+        except OSError as e:
+            msgbox.audit(ws, "ask_blocked_done_failed", msg_id=ask_id, task=tid, error=str(e))
+    msgbox.audit(ws, "timeout", msg_id=ask_id, task=tid, on_timeout="blocked",
+                 done=done_rel if wrote_done else "", done_skipped=skip)
+    print(json.dumps({"ask_id": ask_id, "answered": False, "used_default": False,
+                      "answer_text": ""}, ensure_ascii=False))
+    return 3
+
+
+def _inbox_watch(ws, a, task: str, allow_other: bool) -> int:
+    raw_to = getattr(a, "timeout", None)
+    timeout = 240.0 if raw_to is None else float(raw_to)
+    raw_iv = getattr(a, "interval", None)
+    interval = 2.0 if raw_iv is None else float(raw_iv)
+    if timeout < 0:
+        timeout = 0.0
+    if interval <= 0:
+        interval = 0.05
+    if allow_other:
+        msgbox.audit(ws, "allow_other_task", cmd="inbox-watch", task=task)
+    end = time.monotonic() + timeout
+    try:
+        while True:
+            msgs, cur, reset = msgbox.read_new(ws, "doubao")
+            msgs = [m for m in msgs if m.get("from") == "workbuddy"]
+            if task and not allow_other:
+                msgs = [m for m in msgs if m.get("task") == task]
+            if msgs:
+                if getattr(a, "ack", False):
+                    for m in msgs:
+                        if m.get("type") not in ("receipt", "timeout"):
+                            msgbox.write_receipt(ws, "doubao", m)
+                    cur = msgbox.advance_cursor(ws, "doubao")
+                if getattr(a, "json", False):
+                    print(json.dumps({"ws": str(ws), "task": task, "mode": "watch",
+                                      "count": len(msgs), "messages": msgs, "cursor": cur,
+                                      "reset": reset}, ensure_ascii=False))
+                else:
+                    print(f"[inbox] watch 新事件 {len(msgs)} 条（游标 offset={(cur or {}).get('offset', 0)}）")
+                    for m in msgs:
+                        print(_msg_line(m))
+                return 0
+            left = end - time.monotonic()
+            if left <= 0:
+                if getattr(a, "json", False):
+                    print(json.dumps({"ws": str(ws), "task": task, "mode": "watch", "count": 0,
+                                      "messages": [], "timeout": True}, ensure_ascii=False))
+                else:
+                    print(f"[inbox] watch 超时（{timeout:g}s）：无新事件")
+                return 2
+            time.sleep(min(interval, max(0.02, left)))
+    except Exception as e:  # noqa: BLE001
+        print(f"[inbox] watch 出错：{type(e).__name__}: {e}")
+        return 1
+
+
+def cmd_inbox(a) -> int:
+    """v6.1：豆包侧收件箱（to_doubao）。默认只读不推进不写回执；--unread 折叠后未处理；
+    --new 游标之后新事件；--ack 才写 receipt 并推进豆包游标；--watch 等新事件。"""
+    ws = ws_root(a.ws)
+    task = str(getattr(a, "task", "") or "").strip()
+    allow_other = bool(getattr(a, "allow_other_task", False))
+    if getattr(a, "watch", False):
+        return _inbox_watch(ws, a, task, allow_other)
+    if allow_other:
+        msgbox.audit(ws, "allow_other_task", cmd="inbox", task=task)
+    as_json = bool(getattr(a, "json", False))
+    box = msgbox.box_exists(ws)
+    summary = msgbox.digest(ws, task=task)
+    cur = msgbox.read_cursor(ws, "doubao") if box else {"offset": 0, "last_id": "", "updated": ""}
+    reset = False
+    items: list[dict] = []
+    mode = "all"
+    if getattr(a, "new", False):
+        mode = "new"
+        if box:
+            items, cur, reset = msgbox.read_new(ws, "doubao")
+            items = [dict(m) for m in items if m.get("from") == "workbuddy"]
+        if getattr(a, "unread", False):
+            un = {m.get("id") for m in msgbox.unread(ws, "to_doubao", task=task,
+                                                     allow_other_task=allow_other)}
+            items = [m for m in items if m.get("id") in un]
+    elif getattr(a, "unread", False) or getattr(a, "ack", False):
+        mode = "unread"
+        items = msgbox.unread(ws, "to_doubao", task=task, allow_other_task=allow_other)
+    elif box:
+        idx = msgbox.build_index(ws)
+        for m in idx["to_doubao"]:
+            if m.get("from") != "workbuddy" or m.get("type") == "receipt":
+                continue
+            if task and m.get("task") != task:
+                continue
+            it = dict(m)
+            it["status"] = msgbox.derive_status(m, idx["replies"])
+            items.append(it)
+    if box and items and mode == "new":
+        idx = msgbox.build_index(ws)
+        for it in items:
+            if not it.get("status"):
+                it["status"] = msgbox.derive_status(it, idx["replies"])
+    acked = 0
+    if getattr(a, "ack", False) and box:
+        for m in items:
+            if m.get("type") in ("receipt", "timeout"):
+                continue
+            if msgbox.write_receipt(ws, "doubao", m):
+                acked += 1
+        cur = msgbox.advance_cursor(ws, "doubao")
+    if as_json:
+        print(json.dumps({"ws": str(ws), "task": task, "mode": mode, "box": box,
+                          "count": len(items), "messages": items, "summary": summary,
+                          "acked": acked, "cursor": cur, "reset": reset}, ensure_ascii=False))
+        return 0
+    if not box:
+        print("[inbox] 无消息箱（旧工作区）：0 条")
+        if getattr(a, "summary", False):
+            print("[inbox] 摘要：未读 0 ｜ 待回 ask 0 ｜ 未回执 0 ｜ URGENT 0")
+        return 0
+    if getattr(a, "summary", False):
+        print(f"[inbox] 摘要：未读 {summary['unread']} ｜ 待回 ask {summary['pending_ask']} ｜ "
+              f"未回执 {summary['unacked']} ｜ URGENT {summary['urgent']}")
+    head = {"all": "消息", "new": "新事件", "unread": "未处理"}.get(mode, "消息")
+    print(f"[inbox] {head} {len(items)} 条" + (f"（task={task}）" if task else "")
+          + f" ｜ 游标 offset={(cur or {}).get('offset', 0)}")
+    for m in items:
+        print(_msg_line(m, str(m.get("status", ""))))
+    if getattr(a, "ack", False):
+        print(f"[inbox] 已回执 {acked} 条；豆包游标 offset={(cur or {}).get('offset', 0)}")
+    return 0
+
+
+def cmd_answer(a) -> int:
+    """v6.1：豆包答复 WorkBuddy 的 ask（默认只写文件；--live 可选投递，失败不回滚「文件已答」）。"""
+    ws = ws_root(a.ws)
+    mid = str(getattr(a, "msg_id", "") or "").strip()
+    text = str(getattr(a, "text", "") or "").strip()
+    if not mid:
+        raise DabError("answer 需要 <msg_id>")
+    if not text:
+        raise DabError("answer 需要非空答复文本")
+    task = str(getattr(a, "task", "") or "").strip()
+    allow_other = bool(getattr(a, "allow_other_task", False))
+    if not msgbox.box_exists(ws):
+        print(f"[answer] 无消息箱（旧工作区或尚未收到消息），找不到 {mid}")
+        return 1
+    target = msgbox.find_by_id(ws, "to_doubao", mid)
+    if target is None or target.get("from") != "workbuddy":
+        print(f"[answer] 找不到 WorkBuddy 发来的消息 {mid}（to_doubao）")
+        return 1
+    if task and target.get("task") != task:
+        if not allow_other:
+            msgbox.audit(ws, "cross_task_reject", cmd="answer", msg_id=mid,
+                         task=target.get("task"), want=task)
+            print(f"[answer] 消息 {mid} 属于任务 {target.get('task')}，与 --task {task} 不符 → 拒答"
+                  "（仅 --allow-other-task 放行）")
+            return 1
+        msgbox.audit(ws, "allow_other_task", cmd="answer", msg_id=mid,
+                     task=target.get("task"), want=task)
+    old = msgbox.find_answer(ws, mid)
+    if old is not None:
+        print(f"[answer] 警告：{mid} 已答过（answer {old.get('id')}，{old.get('ts')}）→ 不重复追加（rc=1）")
+        return 1
+    msg = msgbox.make_msg("doubao", target.get("task", ""), "answer", text, reply_to=mid,
+                          meta={"ask_type": target.get("type", "")})
+    try:
+        res = msgbox.append(ws, msg)
+    except Exception as e:  # noqa: BLE001
+        print(f"[answer] 写入消息箱失败：{e}")
+        return 2
+    amsg = res["msg"]
+    try:
+        msgbox.advance_cursor(ws, "doubao")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        idx = msgbox.build_index(ws)
+        if any(r.get("type") == "timeout" for r in idx["replies"].get(mid, [])):
+            msgbox.audit_once(ws, "late_answer", str(amsg.get("id", "")), reply_to=mid,
+                              task=target.get("task", ""), by="answer")
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[answer] 已写入答复 {amsg.get('id')}（reply_to {mid}，task={target.get('task', '')}）")
+    if not getattr(a, "live", False):
+        return 0
+    live_text = f"{msgbox.live_prefix(amsg)} {text}"
+    try:
+        st = load_state(ws)
+    except DabError:
+        st = {"tasks": {}}
+    rc, _det = _live_send(ws, st, target.get("task", ""), live_text, a)
+    if rc != 0:
+        print("[answer] 答复已写入消息箱（文件已答，不回滚）；--live 未成功投递")
+    return rc
+
+
+def cmd_notify(a) -> int:
+    """v6.1：豆包通知 WorkBuddy（stop/note/close；assign 仅由 send/push --live 成功自动记账）。"""
+    ws = ws_root(a.ws)
+    tid = str(getattr(a, "task", "") or "").strip()
+    mtype = str(getattr(a, "type", "") or "").strip().lower()
+    text = str(getattr(a, "text", "") or "").strip()
+    if not tid:
+        raise DabError("notify 需要 --task <任务号>")
+    if mtype not in ("stop", "note", "close"):
+        raise DabError("notify --type 只能是 stop / note / close（assign 只走 send/push 自动记账）")
+    if not text:
+        raise DabError("notify 需要非空 --text")
+    urg = str(getattr(a, "urgency", "") or "normal").strip().lower()
+    if urg not in msgbox.URGENCY:
+        raise DabError(f"--urgency 只能是 {' / '.join(msgbox.URGENCY)}")
+    reply_to = str(getattr(a, "reply_to", "") or "").strip()
+    if mtype == "close" and not reply_to and msgbox.box_exists(ws):
+        # 未指定 reply_to：自动挂到该任务最新一条仍未关闭的 ask
+        for m in reversed(msgbox.all_msgs(ws, "to_doubao")):
+            if m.get("type") == "ask" and m.get("task") == tid and m.get("from") == "workbuddy":
+                mid0 = str(m.get("id", ""))
+                if not any(msgbox.has_reply(ws, mid0, rt) for rt in ("answer", "close", "timeout")):
+                    reply_to = mid0
+                    break
+    msg = msgbox.make_msg("doubao", tid, mtype, text, reply_to=reply_to, urgency=urg)
+    try:
+        res = msgbox.append(ws, msg)
+    except Exception as e:  # noqa: BLE001
+        print(f"[notify] 写入消息箱失败：{e}")
+        return 2
+    nm = res["msg"]
+    print(f"[notify] 已写入 {nm.get('id')} → to_workbuddy（type={mtype} task={tid}"
+          + (f" reply_to={reply_to}" if reply_to else "") + f" urgency={nm.get('urgency')}）")
+    if not getattr(a, "live", False):
+        return 0
+    live_text = f"{msgbox.live_prefix(nm)} {text}"
+    try:
+        st = load_state(ws)
+    except DabError:
+        st = {"tasks": {}}
+    rc, _det = _live_send(ws, st, tid, live_text, a)
+    if rc != 0:
+        print("[notify] 消息已落盘（文件事实不变）；--live 未成功投递")
+    return rc
+
+
 # ----------------------------------------------------------------------------- verify
+def _parse_expect_sha(spec: str) -> list[tuple[str, str]]:
+    """--expect-sha256 解析：裸 sha256 作用于全部结果文件；也可写 `文件名或输出名=sha256`（逗号/分号分隔多项）。"""
+    s = str(spec or "").strip().lower()
+    if not s:
+        return []
+    if "=" not in s:
+        return [("*", s)]
+    out: list[tuple[str, str]] = []
+    for part in re.split(r"[,;]", s):
+        part = part.strip()
+        if not part:
+            continue
+        nm, _, hx = part.partition("=")
+        out.append((nm.strip().lower(), hx.strip()))
+    return out
+
+
+def _sha_rule_hit(rule_name: str, out_name: str, basename: str) -> bool:
+    nm = rule_name.lower()
+    on = out_name.lower()
+    bn = basename.lower()
+    return nm == "*" or nm in (on, bn) or on.endswith("__" + nm)
+
+
 def cmd_verify(a) -> int:
     ws = ws_root(a.ws)
     st = load_state(ws)
@@ -1342,54 +2537,118 @@ def cmd_verify(a) -> int:
             problems.append(f"对方报告无法完成（blocked）：{done.get('notes', '')}")
         elif str(done.get("status", "")).lower() != "ok":
             problems.append(f"DONE status 应为 ok，实际 {done.get('status')!r}")
+        if done.get("actual_model") not in (None, ""):
+            ok_lines.append(f"DONE 上报 actual_model={str(done.get('actual_model')).strip()}（可选字段，仅记录）")
 
     rows_actual = None
+    digest_rows: list[dict] = []
+    alias_by_name: dict[str, str] = {}
     for o in t["outputs"]:
         p = ws / o["path"]
+        kind = str(o.get("kind") or "csv").strip().lower()
         if not p.exists():
             problems.append(f"结果文件不存在：{p}")
             continue
-        if p.stat().st_size == 0:
+        size = p.stat().st_size
+        if size == 0:
             problems.append(f"结果文件是空文件：{p}")
             continue
         try:
-            header, data = read_csv_rows(p)
-        except (UnicodeDecodeError, csv.Error, OSError) as e:  # noqa: PERF203
-            problems.append(f"结果文件编码/格式无法解析（需 UTF-8 CSV）：{p.name} — {type(e).__name__}: {e}")
+            raw = p.read_bytes()
+        except OSError as e:  # noqa: PERF203
+            problems.append(f"结果文件读取失败：{p.name} — {type(e).__name__}: {e}")
             continue
-        if header is None:
-            problems.append(f"结果文件没有任何内容：{p.name}")
-            continue
-        if len(set(header)) != len(header):
-            problems.append(f"表头有重复列：{header}")
-        miss = [c for c in o["required_columns"] if c not in header]
-        if miss:
-            problems.append(f"表头缺少必需列：{miss}；实际表头：{header}")
+        digest_rows.append({"name": o["name"], "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+        alias_by_name[o["name"]] = p.name
+        if kind == "csv":
+            try:
+                header, data = read_csv_rows(p)
+            except (UnicodeDecodeError, csv.Error, OSError) as e:  # noqa: PERF203
+                problems.append(f"结果文件编码/格式无法解析（需 UTF-8 CSV）：{p.name} — {type(e).__name__}: {e}")
+                continue
+            if header is None:
+                problems.append(f"结果文件没有任何内容：{p.name}")
+                continue
+            local: list[str] = []
+            if len(set(header)) != len(header):
+                local.append(f"表头有重复列：{header}")
+            miss = [c for c in (o.get("required_columns") or []) if c not in header]
+            if miss:
+                local.append(f"表头缺少必需列：{miss}；实际表头：{header}")
+            else:
+                min_r = int(o.get("min_rows") or 0)
+                if len(data) < min_r:
+                    local.append(f"数据行数 {len(data)} 少于要求 {min_r}")
+                key_col = str(o.get("key") or "")
+                key_i = header.index(key_col) if key_col in header else -1
+                if key_i >= 0:
+                    seen, dup, empty, badw = set(), [], 0, 0
+                    for r in data:
+                        if len(r) != len(header):
+                            badw += 1
+                            continue
+                        k = r[key_i].strip()
+                        if not k:
+                            empty += 1
+                            continue
+                        if k in seen:
+                            dup.append(k)
+                        seen.add(k)
+                    if empty:
+                        local.append(f"主键列「{key_col}」有 {empty} 行为空")
+                    if dup:
+                        local.append(f"主键列「{key_col}」有重复：{dup[:8]}")
+                    if badw:
+                        local.append(f"有 {badw} 行列数与表头（{len(header)} 列）不一致")
+                rows_actual = len(data)
+                if not local:
+                    ok_lines.append(f"结果文件 {p.name}：{len(data)} 行数据，表头齐全，主键「{key_col}」唯一性已查")
+            if local:
+                problems.extend(local)
         else:
-            if len(data) < o["min_rows"]:
-                problems.append(f"数据行数 {len(data)} 少于要求 {o['min_rows']}")
-            key_i = header.index(o["key"]) if o["key"] in header else -1
-            if key_i >= 0:
-                seen, dup, empty, badw = set(), [], 0, 0
-                for r in data:
-                    if len(r) != len(header):
-                        badw += 1
-                        continue
-                    k = r[key_i].strip()
-                    if not k:
-                        empty += 1
-                        continue
-                    if k in seen:
-                        dup.append(k)
-                    seen.add(k)
-                if empty:
-                    problems.append(f"主键列「{o['key']}」有 {empty} 行为空")
-                if dup:
-                    problems.append(f"主键列「{o['key']}」有重复：{dup[:8]}")
-                if badw:
-                    problems.append(f"有 {badw} 行列数与表头（{len(header)} 列）不一致")
-            rows_actual = len(data)
-            ok_lines.append(f"结果文件 {p.name}：{len(data)} 行数据，表头齐全，主键「{o['key']}」唯一性已查")
+            # v6.0（P1-2）：text / md —— UTF-8 解码 + 非空 + 字节下限 + 非空行下限 + 必含子串
+            local = []
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError as e:
+                problems.append(f"结果文件编码无法解析（需 UTF-8 的 {kind}）：{p.name} — {type(e).__name__}: {e}")
+                continue
+            if not text.strip():
+                problems.append(f"结果文件没有有效内容：{p.name}")
+                continue
+            n_lines = len([ln for ln in text.splitlines() if ln.strip()])
+            min_b = int(o.get("min_bytes") or 0)
+            if min_b and len(raw) < min_b:
+                local.append(f"结果文件 {p.name} 大小 {len(raw)} 字节，少于要求的 {min_b} 字节")
+            min_r = int(o.get("min_rows") or 0)
+            if min_r and n_lines < min_r:
+                local.append(f"结果文件 {p.name} 非空行数 {n_lines}，少于要求的 {min_r} 行")
+            exp_list = [str(x) for x in (o.get("expect") or []) if str(x) != ""]
+            miss_x = [s for s in exp_list if s not in text]
+            if miss_x:
+                local.append(f"结果文件 {p.name} 缺少必需内容（--expect）：{miss_x}")
+            if local:
+                problems.extend(local)
+            else:
+                rows_actual = n_lines
+                ok_lines.append(f"结果文件 {p.name}（{KIND_LABELS.get(kind, kind)}）：{len(raw)} 字节，{n_lines} 个非空行，UTF-8 可解码"
+                                + (f"，大小达标（≥{min_b} 字节）" if min_b else "")
+                                + (f"，必含文本 {len(exp_list)} 项已查" if exp_list else ""))
+
+    # v6.0（P1-2）：--expect-sha256 复核（可选；复核/重放用）
+    expect_sha_rules = _parse_expect_sha(str(getattr(a, "expect_sha256", "") or ""))
+    if expect_sha_rules:
+        if not digest_rows:
+            problems.append("--expect-sha256 无法校验：没有可读取的结果文件")
+        for d in digest_rows:
+            wants = [hx for nm, hx in expect_sha_rules
+                     if _sha_rule_hit(nm, d["name"], alias_by_name.get(d["name"], ""))]
+            if not wants:
+                problems.append(f"--expect-sha256 缺少针对 {d['name']} 的期望值（规则未匹配）")
+            elif d["sha256"] not in wants:
+                problems.append(f"结果文件 {d['name']} sha256 与 --expect-sha256 不一致：期望 {wants[0][:16]}…，实际 {d['sha256'][:16]}…")
+            else:
+                ok_lines.append(f"--expect-sha256 校验通过：{d['name']} {d['sha256'][:16]}…")
 
     if isinstance(done, dict) and done.get("rows") is not None and rows_actual is not None:
         try:
@@ -1499,6 +2758,10 @@ def cmd_verify(a) -> int:
             pbox["action"] = "collected"
             return _NO_SAVE
         ft["status"] = "passed"
+        if isinstance(done, dict) and str(done.get("actual_model") or "").strip():
+            ft["actual_model"] = str(done.get("actual_model")).strip()   # v6.0（P1-9）：DONE 可选 actual_model
+        # v6.0（P1-2）：记录通过验收时各产物的 {name,bytes,sha256}，collect 归档前据此比对（重验通过覆盖旧摘要）
+        ft["verified_digests"] = [dict(d) for d in digest_rows]
         ft.pop("blocked_notes", None)
         ft.pop("blocked_done_sig", None)
         ft.pop("returned_done_sig", None)   # 通过后清掉退回时的指纹（与 README 8.1 一致）
@@ -1535,6 +2798,51 @@ def cmd_collect(a) -> int:
     if missing:
         raise DabError("结果文件不存在，无法归档：" + "；".join(missing)
                        + "（可能被清理或移走；放回原文件，或让对方重新生成后再 collect）")
+    # v6.0（P1-2）：归档前摘要校验（不改任务状态；不一致拒绝，任务保持 passed，可重验）
+    actual_digests: dict[str, dict] = {}
+    try:
+        for o in t["outputs"]:
+            p = ws / o["path"]
+            raw = p.read_bytes()
+            actual_digests[o["name"]] = {"name": o["name"], "bytes": len(raw),
+                                         "sha256": hashlib.sha256(raw).hexdigest(), "basename": p.name}
+    except OSError as e:  # noqa: BLE001
+        raise DabError(f"归档失败（读取结果文件出错）：{type(e).__name__}: {e}")
+    expect_sha_rules = _parse_expect_sha(str(getattr(a, "expect_sha256", "") or ""))
+    if expect_sha_rules:
+        for o in t["outputs"]:
+            act = actual_digests[o["name"]]["sha256"]
+            wants = [hx for nm, hx in expect_sha_rules
+                     if _sha_rule_hit(nm, o["name"], actual_digests[o["name"]]["basename"])]
+            if not wants:
+                raise DabError(f"归档前 --expect-sha256 校验无法进行：规则里没有匹配 {o['name']} 的期望值（未归档，任务保持 {t['status']}）")
+            if act not in wants:
+                raise DabError(f"归档前 --expect-sha256 校验失败：{o['name']} 期望 {wants[0][:16]}…，实际 {act[:16]}…"
+                               f"（未归档，任务保持 {t['status']}；可核对 --expect-sha256 后重试）")
+            print(f"[collect] --expect-sha256 校验通过：{o['name']} {act[:16]}…")
+    vd = t.get("verified_digests")
+    if isinstance(vd, list) and vd:
+        for o in t["outputs"]:
+            info = actual_digests[o["name"]]
+            exp = ""
+            for d in vd:
+                if isinstance(d, dict) and _sha_rule_hit(str(d.get("name") or ""), o["name"], info["basename"]):
+                    exp = str(d.get("sha256") or "").strip().lower()
+                    break
+            if not exp and len(vd) == len(t["outputs"]):
+                d0 = vd[t["outputs"].index(o)]
+                if isinstance(d0, dict):
+                    exp = str(d0.get("sha256") or "").strip().lower()
+            if not exp:
+                print(f"[collect] WARN {o['name']} 在 verified_digests 中没有摘要记录 → 跳过该项比对，放行")
+                continue
+            if exp != info["sha256"]:
+                raise DabError(f"归档摘要校验失败，无法归档：{o['name']} 的 sha256 与 verify 记录不一致"
+                               f"（期望 {exp[:16]}…，实际 {info['sha256'][:16]}…）→ 拒绝归档；"
+                               f"任务保持 passed、未重新归档，可重新 verify 后再 collect")
+            print(f"[collect] 摘要校验通过：{o['name']} {exp[:16]}…（与 verify 记录一致）")
+    else:
+        print("[collect] WARN 任务无 verified_digests（旧任务/旧验收记录）→ 跳过归档前摘要比对，放行归档（建议重新 verify 以记录摘要）")
     # v4.4（M-4）：先解码/校验全部结果文件，再创建归档目录；编码识别不出就拒绝归档——
     # 不再 raw-fallback 把非 UTF-8 文件送进 shared（下游 compare 按 UTF-8 读会当场崩）
     # v4.5（M-5）：不管什么编码都先过一遍 csv.reader 解析校验（超长字段等 csv.Error 在此拦下），
@@ -1544,10 +2852,29 @@ def cmd_collect(a) -> int:
         for o in t["outputs"]:
             src = ws / o["path"]
             dst_name = f"{t['to']}__{o['name']}"
+            kind = str(o.get("kind") or "csv").strip().lower()
             # v4.3（M-2）：source_encoding 语义写清楚：utf-8 / utf-8-bom / gb18030 / utf-16；
             # 非 UTF-8 源在归档时统一转成 UTF-8（converted=True），下游 compare 只认 UTF-8 也能读（N-1）
             raw = src.read_bytes()
             converted = False
+            if kind != "csv":
+                # v6.0（P1-2）：text/md 不做 CSV 解析/转码，只认 UTF-8（可带 BOM，归档时去 BOM 成纯 UTF-8）
+                try:
+                    text = raw.decode("utf-8-sig")
+                except UnicodeDecodeError as e:  # noqa: PERF203
+                    raise DabError(f"结果文件编码无法解析，无法归档：{src.name}（{type(e).__name__}: {e}）；"
+                                   f"请让对方重新生成 UTF-8 结果文件，重新 verify 后再 collect")
+                if not text.strip():
+                    raise DabError(f"结果文件没有有效内容，无法归档：{src.name}")
+                if raw.startswith(b"\xef\xbb\xbf"):
+                    src_enc = "utf-8-bom"
+                    payload = text.encode("utf-8")
+                    converted = True
+                else:
+                    src_enc = "utf-8"
+                    payload = None
+                prepared.append((src, dst_name, src_enc, converted, payload))
+                continue
             try:
                 text, enc = _decode_csv_bytes(raw)
                 rows = [r for r in csv.reader(io.StringIO(text, newline="")) if any(c.strip() for c in r)]
@@ -1643,6 +2970,7 @@ def _write_accept_summary(ws: Path, t: dict, files: list[dict], out_dir: Path | 
     lines = [f"# 验收摘要 {t['id']}", "",
              f"- 标题：{t['title']}",
              f"- 执行方：{label(t['to'])}（{t['to']}）",
+             f"- 实际模型（DONE actual_model，可选）：{t.get('actual_model') or '（未上报）'}",
              f"- 任务创建：{t.get('created_at', '')}；截止：{t.get('deadline', '')}",
              f"- 归档时间：{iso()}；验收/退回次数：attempts={t.get('attempts', 0)}",
              "", "## 产出文件", ""]
@@ -1690,6 +3018,12 @@ def cmd_compare(a) -> int:
     for t in (tA, tB):
         if t["status"] not in ("collected",):
             raise DabError(f"{t['id']} 当前「{STATUS_TEXT.get(t['status'], t['status'])}」，先 verify + collect 再比对")
+        # v6.0（P1-2）：入口先判产物类型，非 CSV 明确报错（不再等 csv.reader 抛 UnicodeDecodeError）
+        for o in t["outputs"]:
+            kd = str(o.get("kind") or "csv").strip().lower()
+            if kd != "csv":
+                raise DabError(f"compare 只支持 CSV 产物：{t['id']} 的结果文件 {o['name']} kind={kd!r}"
+                               f"（{KIND_LABELS.get(kd, kd)}）不支持双评比对；文本/Markdown 请人工审阅")
 
     def find(t: dict) -> Path:
         sdir = ws / "shared" / t["id"]
@@ -2019,7 +3353,11 @@ def _run_body(a) -> int:
                     t_wait = time.time()
                     idle_limit = getattr(a, "idle_wait", 300)
                     while True:
-                        rc_p = cmd_push(argparse.Namespace(ws=a.ws, tid=tid, live=True, force=False, quiet=True))
+                        rc_p = cmd_push(argparse.Namespace(
+                            ws=a.ws, tid=tid, live=True, force=False, quiet=True,
+                            chat=getattr(a, "chat", ""), allow_any_chat=getattr(a, "allow_any_chat", False),
+                            chat_strict=getattr(a, "chat_strict", False), model="",
+                            allow_paid_model=getattr(a, "allow_paid_model", False)))
                         if rc_p == 0:
                             pushed = True
                             print(f"[run] {tid} 派工单已发出 → WorkBuddy", flush=True)
@@ -2039,19 +3377,23 @@ def _run_body(a) -> int:
                         break
                     if not pushed:
                         print("[run] push 没成功 → 队列暂停")
-                        if rc_p == 8:
+                        if rc_p == 7:
+                            reason = "模型切换/回读失败（rc=7），未发送"
+                        elif rc_p == 8:
                             reason = f"无法确认对方忙闲超时（{idle_limit}s，CDP 异常）"
                         elif rc_p == 3:
-                            reason = f"对方忙超时（{idle_limit}s）"
+                            reason = f"对方忙或会话不匹配超时（{idle_limit}s）"
                         else:
                             reason = f"push 失败（rc={rc_p}）"
-                        overall = pause(tid, reason, 2, i)
+                        overall = pause(tid, reason, 2 if rc_p != 7 else 7, i)
                         break
-                # 3. escort
+                # 3. escort（v6.0：--chat / --allow-any-chat / --chat-strict 透传）
                 rc_e = cmd_escort(argparse.Namespace(
                     ws=a.ws, tid=tid, timeout=a.timeout, interval=a.interval, max_nudges=a.max_nudges,
                     stuck_sec=getattr(a, "stuck_sec", 300.0), auto_stop=getattr(a, "auto_stop", False),
-                    report_stale_sec=getattr(a, "report_stale_sec", 180.0)))
+                    report_stale_sec=getattr(a, "report_stale_sec", 180.0),
+                    chat=getattr(a, "chat", ""), allow_any_chat=getattr(a, "allow_any_chat", False),
+                    chat_strict=getattr(a, "chat_strict", False)))
                 if rc_e == 0:
                     # v4.1（G-4）：escort 遇作废任务也返回 0，但不是“完成”——只有真的归档/已通过才算完成
                     st_after = load_state(ws)
@@ -2065,6 +3407,10 @@ def _run_body(a) -> int:
                     reason = f"escort 退出但状态是「{STATUS_TEXT.get(t_after['status'], t_after['status'])}」，未归档"
                     print(f"[run] {tid} {reason} → 不计完成，队列暂停")
                     overall = pause(tid, reason, 6, i)
+                    break
+                if rc_e == 3:
+                    print(f"[run] {tid} 会话不匹配/通道拒绝（rc=3）→ 队列暂停")
+                    overall = pause(tid, "会话不匹配或通道拒绝（--chat-strict / 会话闸拒绝）", 3, i)
                     break
                 if rc_e == 5:
                     print(f"[run] {tid} 对方 blocked → 需人工介入 → 队列暂停（重跑队列会跳过它继续后面的任务）")
@@ -2222,6 +3568,7 @@ def cmd_run(a) -> int:
 # ----------------------------------------------------------------------------- doctor
 def cmd_doctor(a) -> int:
     print(f"[doctor] Python {sys.version.split()[0]}，平台 {sys.platform}")
+    print(f"[doctor] 版本：{VERSION_LINE}")
     procs = []
     try:
         import psutil
@@ -2246,7 +3593,26 @@ def cmd_doctor(a) -> int:
         ch = bridge.check("workbuddy")
         print(f"  CDP 9223：{'可用 — ' + ch['detail'] if ch['ok'] else '不可用 — ' + ch['detail']}")
     except Exception as e:  # noqa: BLE001
+        bridge = None  # type: ignore
         print(f"  CDP 9223：检查失败 {e}")
+    # v6.0（P1-4）：探测 WorkBuddy 实际文件版本并与声明比对（探测失败 fail-soft，只打一行提示）
+    try:
+        if bridge is not None and hasattr(bridge, "detect_workbuddy_version"):
+            actual, src = bridge.detect_workbuddy_version()
+        else:
+            actual, src = "", "bridge 模块缺 detect_workbuddy_version"
+        if actual:
+            if actual == WB_TESTED:
+                verdict = "与声明一致"
+            elif _ver_tuple(actual) >= _ver_tuple(WB_MIN):
+                verdict = f"在兼容范围（>= {WB_MIN}），未实测该版本"
+            else:
+                verdict = f"⚠ 低于最低兼容版本 {WB_MIN}，请升级 WorkBuddy"
+            print(f"  WorkBuddy 版本：探测到 {actual}（声明实测 {WB_TESTED}，最低 {WB_MIN}）→ {verdict}")
+        else:
+            print(f"  WorkBuddy 版本：探测失败（{src or '未知原因'}），跳过比对（fail-soft）")
+    except Exception as e:  # noqa: BLE001
+        print(f"  WorkBuddy 版本：探测异常（{type(e).__name__}: {e}），跳过比对（fail-soft）")
     if a.ws:
         st = load_state(a.ws)
         print(f"  工作区 {ws_root(a.ws)}：{len(st['tasks'])} 个任务")
@@ -2256,6 +3622,7 @@ def cmd_doctor(a) -> int:
 # ----------------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dab.py", description="协同调度器（豆包中枢 → WorkBuddy；已剔除 Loomy）")
+    p.add_argument("--version", action="version", version=VERSION_LINE)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init", help="初始化协作工作区")
@@ -2268,12 +3635,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", required=True)
     s.add_argument("--brief", required=True, help="任务说明文件路径；'-' 表示从标准输入读")
     s.add_argument("--out", default="result.csv", help="结果文件名（默认 result.csv）")
-    s.add_argument("--columns", default="", help='结果 CSV 必须包含的列，逗号分隔，如 "密号,得分"')
-    s.add_argument("--key", default="", help="主键列名")
-    s.add_argument("--min-rows", type=int, default=1, dest="min_rows")
+    s.add_argument("--out-kind", dest="out_kind", default="csv", choices=("csv", "text", "md"),
+                   help="产物类型：csv（默认）/ text / md（v6.0 P1-2 通用验收；text/md 不要求 --columns/--key）")
+    s.add_argument("--columns", default="", help='结果 CSV 必须包含的列，逗号分隔，如 "密号,得分"（仅 csv 必填）')
+    s.add_argument("--key", default="", help="主键列名（仅 csv 必填）")
+    s.add_argument("--min-rows", type=int, default=1, dest="min_rows",
+                   help="最少行数（csv=数据行；text/md=非空行，默认 1）")
+    s.add_argument("--min-bytes", type=int, default=0, dest="min_bytes",
+                   help="结果文件最少字节数（text/md 常用；0=不额外要求大小）")
+    s.add_argument("--expect", action="append", default=None,
+                   help="text/md 结果必须包含的子串（可多次；全部都要命中）")
     s.add_argument("--deadline-min", type=int, default=240, dest="deadline_min", help="截止时间（从现在起多少分钟）")
     s.add_argument("--priority", default="普通")
     s.add_argument("--note", default="")
+    s.add_argument("--chat", default="", help="目标任务会话标题关键词（写入 state/任务卡，push/escort 缺省读取；fail-closed）")
+    s.add_argument("--model", default="", help="模型要求：具体模型名或 auto（写入任务卡；默认空=完全不碰当前模型）")
     s.set_defaults(func=cmd_send)
 
     s = sub.add_parser("push", help="把派工单敲门语送进对方窗口（默认干跑，加 --live 才真发）")
@@ -2281,6 +3657,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("tid")
     s.add_argument("--live", action="store_true")
     s.add_argument("--force", action="store_true", help="对方正在生成中也硬发（默认遇到忙会拒发，返回码 3）")
+    s.add_argument("--chat", default="", help="目标会话标题关键词（默认读任务/state 里的 chat；都没有则拒绝 rc=3）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat",
+                   help="显式放行不校验会话归属（打 WARNING，仅限人工确认）")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict",
+                   help="被切窗（ABORT_WRONG_CHAT）时空闲重试，遇到直接 rc=3 暂停")
+    s.add_argument("--model", default="", help="本次推送临时指定模型要求（覆盖任务卡；名称或 auto）")
+    s.add_argument("--allow-paid-model", action="store_true", dest="allow_paid_model",
+                   help="允许自动切到非免费（计费倍率）模型（默认拒绝）")
     s.set_defaults(func=cmd_push)
 
     s = sub.add_parser("abort", help="作废任务（旧卡立即失效、不再验收；不重派）")
@@ -2302,6 +3686,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--stop", action="store_true", help="只中断对方当前生成（不推送新派工单）")
     s.add_argument("--live", action="store_true", help="中断对方当前生成并立即推送新派工单")
     s.add_argument("--force", action="store_true", help="推送时不检查对方是否忙")
+    s.add_argument("--chat", default="", help="目标会话标题关键词（默认继承旧任务 chat；都没有则拒绝 rc=3）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat", help="显式放行不校验会话归属")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict", help="被切窗时直接 rc=3 暂停")
+    s.add_argument("--model", default="", help="新任务模型要求（默认继承旧任务；名称或 auto）")
     s.set_defaults(func=cmd_revise)
 
     s = sub.add_parser("escort", help="自动护航：WorkBuddy 每轮回复结束就查 DONE → 有自动验收归档，没有自动催办")
@@ -2316,6 +3704,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="检测到卡住时自动停手并发【续跑】（默认只告警不动手）")
     s.add_argument("--report-stale-sec", type=float, default=180.0, dest="report_stale_sec",
                    help="报告停滞预警：busy 且页面在变化但报告这么久没新增 → 只打一行预警不自动停手（默认 180；0=不检测）")
+    s.add_argument("--chat", default="", help="目标会话标题关键词（默认读任务/state 里的 chat；都没有则拒绝 rc=3）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat", help="显式放行不校验会话归属")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict",
+                   help="被切窗（ABORT_WRONG_CHAT）不等待重试，直接 rc=3 暂停")
+    s.add_argument("--inbox", action="store_true",
+                   help="v6.1：附加打印消息箱 [inbox] 提示行（只读，不自动消费/答复，默认关闭）")
     s.set_defaults(func=cmd_escort)
 
     s = sub.add_parser("run", help="串行任务队列：逐任务「新建会话→push→escort」，完成一个跑下一个；blocked/催尽/超时暂停")
@@ -2330,9 +3724,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="报告停滞预警秒数（默认 180；0=不检测；只预警不自动停手）")
     s.add_argument("--no-newchat", action="store_false", dest="newchat", default=True,
                    help="不新建任务会话，沿用 WorkBuddy 当前对话（默认每个任务都先新建空对话）")
-    s.add_argument("--idle-wait", type=int, default=300, dest="idle_wait", help="push 时对方正忙：最多等多少秒（默认 300）")
+    s.add_argument("--idle-wait", type=int, default=300, dest="idle_wait", help="push 时对方正忙/被切窗：最多等多少秒（默认 300）")
     s.add_argument("--resume", action="store_true", help="断点续跑：读 logs/queue_state.json 的上次 pending 接着跑（默认跳过 blocked 任务）")
     s.add_argument("--log", default="", help="日志文件（追加）；省略=写 ws/logs/run_<日期>.log")
+    s.add_argument("--chat", default="", help="目标会话标题关键词（透传给每次 push/escort；默认读任务/state 的 chat）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat", help="显式放行不校验会话归属")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict", help="被切窗时直接 rc=3 暂停")
+    s.add_argument("--allow-paid-model", action="store_true", dest="allow_paid_model",
+                   help="允许自动切到非免费（计费倍率）模型（默认拒绝）")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("ack", help="手动标记已接单")
@@ -2346,6 +3745,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_status)
 
+    s = sub.add_parser("board", help="实时合成看板：状态/最后报告(停滞标红)/DONE/产物/建议下一步（不连 CDP）")
+    s.add_argument("ws", nargs="?", default="", help="工作区路径（也可用 --ws）")
+    s.add_argument("--ws", dest="ws_flag", default="", help="工作区路径（与位置参数二选一）")
+    s.add_argument("--json", action="store_true", help="输出 JSON（含 stale/last_report/outputs/next）")
+    s.add_argument("--stale-sec", type=float, default=180.0, dest="stale_sec",
+                   help="报告停滞阈值秒数（默认 180；0=不标红）")
+    s.set_defaults(func=cmd_board)
+
     s = sub.add_parser("wait", help="轮询等对方交卷")
     s.add_argument("ws")
     s.add_argument("tid")
@@ -2354,14 +3761,93 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--auto", action="store_true", help="交卷后自动验收，通过则自动归档")
     s.set_defaults(func=cmd_wait)
 
+    # ---- v6.1 双向消息箱命令面 ----
+    s = sub.add_parser("check", help="WorkBuddy 查收 to_workbuddy 未读（只读；--ack 才回执并推进 workbuddy 游标）")
+    s.add_argument("ws")
+    s.add_argument("--task", default="", help="只看本任务（他任务消息不消费并记 audit）")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--ack", action="store_true", help="写 receipt 并推进 workbuddy 游标")
+    s.add_argument("--allow-other-task", action="store_true", dest="allow_other_task",
+                   help="显式放行其他 task 的消息（必记 audit）")
+    s.set_defaults(func=cmd_check)
+
+    s = sub.add_parser("say", help="WorkBuddy 写消息到 to_doubao（risk|blocked|done|note|ping）")
+    s.add_argument("ws")
+    s.add_argument("--task", required=True)
+    s.add_argument("--type", required=True, choices=("risk", "blocked", "done", "note", "ping"))
+    s.add_argument("--text", required=True)
+    s.add_argument("--urgency", default="normal", choices=("info", "normal", "urgent"))
+    s.set_defaults(func=cmd_say)
+
+    s = sub.add_parser("ask", help="WorkBuddy 向豆包提问并阻塞等答（stdout 输出 JSON；rc=0 已答/默认继续，rc=3 超时阻塞）")
+    s.add_argument("ws")
+    s.add_argument("--task", required=True)
+    s.add_argument("--text", required=True)
+    s.add_argument("--default", default="", help="超时默认：<值>|continue|blocked（仅 --on-timeout blocked 时可省略）")
+    s.add_argument("--options", default="", help="可选项，用 | 分隔，例如 \"A|B\"")
+    s.add_argument("--timeout", type=float, default=90.0, help="等答秒数（默认 90，硬上限 600）")
+    s.add_argument("--on-timeout", default="", dest="on_timeout", choices=("", "continue", "blocked"),
+                   help="超时动作：continue（按 default 继续，rc=0）/ blocked（写 blocked DONE，rc=3）")
+    s.add_argument("--urgency", default="normal", choices=("info", "normal", "urgent"))
+    s.set_defaults(func=cmd_ask)
+
+    s = sub.add_parser("inbox", help="豆包收件箱 to_doubao（默认只读；--ack 才回执并推进豆包游标；--watch 等新事件）")
+    s.add_argument("ws")
+    s.add_argument("--task", default="", help="只看本任务（他任务消息不消费并记 audit）")
+    s.add_argument("--unread", action="store_true", help="折叠后未回执/未答的消息")
+    s.add_argument("--new", action="store_true", dest="new", help="游标之后的新事件")
+    s.add_argument("--summary", action="store_true", help="打印摘要（未读/待回 ask/未回执/URGENT）")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--ack", action="store_true", help="写 receipt 并推进豆包游标")
+    s.add_argument("--allow-other-task", action="store_true", dest="allow_other_task",
+                   help="显式放行其他 task 的消息（必记 audit）")
+    s.add_argument("--watch", action="store_true", help="等待新事件（rc=0 有新事件 / rc=2 超时 / rc=1 错误）")
+    s.add_argument("--timeout", type=float, default=240.0, help="--watch 最长等待秒数（默认 240）")
+    s.add_argument("--interval", type=float, default=2.0, help="--watch 轮询间隔秒数（默认 2）")
+    s.set_defaults(func=cmd_inbox)
+
+    s = sub.add_parser("answer", help="豆包答复 WorkBuddy 的 ask（默认只写文件；--live 可选投递）")
+    s.add_argument("ws")
+    s.add_argument("msg_id", help="要答复的 ask 消息 id（to_doubao）")
+    s.add_argument("text", help="答复文本")
+    s.add_argument("--task", default="", help="声明当前任务号；与消息 task 不符则拒答（除非 --allow-other-task）")
+    s.add_argument("--allow-other-task", action="store_true", dest="allow_other_task",
+                   help="显式放行其他 task 的消息（必记 audit）")
+    s.add_argument("--live", action="store_true", help="同时把答复投递到 WorkBuddy 会话（失败不回滚文件已答）")
+    s.add_argument("--chat", default="", help="会话关键词（任务 state chat 优先；都没有则 rc=3）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat",
+                   help="显式放行不校验会话归属（打 WARNING，仅限人工确认）")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict",
+                   help="被切窗（ABORT_WRONG_CHAT）直接 rc=3")
+    s.set_defaults(func=cmd_answer)
+
+    s = sub.add_parser("notify", help="豆包通知 WorkBuddy（stop|note|close；assign 只走 send/push 自动记账）")
+    s.add_argument("ws")
+    s.add_argument("--task", required=True)
+    s.add_argument("--type", required=True, choices=("stop", "note", "close"))
+    s.add_argument("--text", required=True)
+    s.add_argument("--reply-to", default="", dest="reply_to", help="close 可指定 reply_to 的 ask id（省略=自动挂最新未关闭 ask）")
+    s.add_argument("--urgency", default="normal", choices=("info", "normal", "urgent"))
+    s.add_argument("--live", action="store_true", help="同时投递到 WorkBuddy 会话（失败不回滚文件已写）")
+    s.add_argument("--chat", default="", help="会话关键词（任务 state chat 优先；都没有则 rc=3）")
+    s.add_argument("--allow-any-chat", action="store_true", dest="allow_any_chat",
+                   help="显式放行不校验会话归属（打 WARNING，仅限人工确认）")
+    s.add_argument("--chat-strict", action="store_true", dest="chat_strict",
+                   help="被切窗（ABORT_WRONG_CHAT）直接 rc=3")
+    s.set_defaults(func=cmd_notify)
+
     s = sub.add_parser("verify", help="验收闸门：查 DONE 与结果文件，不合格出退回单")
     s.add_argument("ws")
     s.add_argument("tid")
+    s.add_argument("--expect-sha256", dest="expect_sha256", default="",
+                   help="可选：复核/重放用，校验结果文件 sha256（裸 hex 或 文件名=hex，多个逗号分隔）")
     s.set_defaults(func=cmd_verify)
 
     s = sub.add_parser("collect", help="把验收通过的结果归档到 shared/<task>/")
     s.add_argument("ws")
     s.add_argument("tid")
+    s.add_argument("--expect-sha256", dest="expect_sha256", default="",
+                   help="可选：归档前再校验结果文件 sha256（同 verify --expect-sha256 口径）")
     s.set_defaults(func=cmd_collect)
 
     s = sub.add_parser("compare", help="比对两方已归档结果，输出分歧清单与报告（需两个任务号）")
