@@ -28,6 +28,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -42,7 +43,7 @@ if str(_HERE) not in sys.path:
 try:  # v6.0（P1-4）：单一版本源
     from version import VERSION_LINE, WB_MIN, WB_TESTED, __version__  # noqa: F401
 except Exception:  # pragma: no cover
-    __version__ = "6.1.0"
+    __version__ = "6.1.1"
     WB_TESTED = "5.14.3"
     WB_MIN = "5.14.2"
     VERSION_LINE = f"dual-ai-collab v{__version__} (WorkBuddy {WB_TESTED} tested, >={WB_MIN})"
@@ -1427,11 +1428,13 @@ def _cmd_escort_body(a) -> int:
             try:
                 mb_e = msgbox.digest(ws, task=a.tid)
                 key_mb = (mb_e.get("unread", 0), mb_e.get("pending_ask", 0),
-                          mb_e.get("unacked", 0), mb_e.get("urgent", 0))
+                          mb_e.get("unacked", 0), mb_e.get("urgent", 0),
+                          mb_e.get("pending_urgent", 0))
                 if mb_e.get("box") and key_mb != inbox_last:
                     inbox_last = key_mb
                     print(f"[escort] [inbox] 待回 ask {mb_e['pending_ask']} ｜ 未回执 {mb_e['unacked']} ｜ "
-                          f"URGENT {mb_e['urgent']}（只提示，不自动消费/答复）", flush=True)
+                          f"URGENT 累计 {mb_e['urgent']}（待处理 {mb_e.get('pending_urgent', 0)}）"
+                          "（只提示，不自动消费/答复）", flush=True)
             except Exception:  # noqa: BLE001
                 pass
         st = load_state(ws)
@@ -1872,7 +1875,8 @@ def cmd_board(a) -> int:
           f"上次模型（state 缓存）：{last_model or '（未记录）'}")
     if mb.get("box"):
         print(f"[board] 消息箱：未读 {mb['unread']}（待回 ask {mb['pending_ask']} / 未回执 {mb['unacked']}）"
-              f"｜ URGENT {mb['urgent']}（只读提示：inbox 查看，--ack 回执）")
+              f"｜ URGENT 累计 {mb['urgent']}（待处理 {mb.get('pending_urgent', 0)}）"
+              "（只读提示：inbox 查看，--ack 回执）")
     if not rows:
         print("[board] 暂无任务")
         return 0
@@ -2144,6 +2148,8 @@ def cmd_ask(a) -> int:
         raise DabError("--on-timeout continue 需要 --default <值|continue>（否则超时无默认可依）")
     raw_to = getattr(a, "timeout", None)
     timeout = 90.0 if raw_to is None else float(raw_to)
+    if not math.isfinite(timeout):
+        raise DabError("--timeout 必须是有限数字（nan/inf 不接受）")
     if timeout < 0:
         raise DabError("--timeout 不能为负数")
     if timeout > 600:
@@ -2151,7 +2157,15 @@ def cmd_ask(a) -> int:
     urg = str(getattr(a, "urgency", "") or "normal").strip().lower()
     if urg not in msgbox.URGENCY:
         raise DabError(f"--urgency 只能是 {' / '.join(msgbox.URGENCY)}")
-    options = [x.strip() for x in str(getattr(a, "options", "") or "").split("|") if x.strip()]
+    raw_opts = [x.strip() for x in str(getattr(a, "options", "") or "").split("|") if x.strip()]
+    options = []
+    _seen_opts = set()
+    for x in raw_opts:
+        if x not in _seen_opts:
+            _seen_opts.add(x)
+            options.append(x)
+    if default_raw and options and default_raw not in options and dl not in ("continue", "blocked"):
+        print(f"[ask] WARNING: --default {default_raw!r} 不在 --options 中（按自由输入继续）", file=sys.stderr)
     st = load_state(ws)
     t = get_task(st, tid)
     if t.get("status") in ("aborted", "collected"):
@@ -2181,25 +2195,25 @@ def cmd_ask(a) -> int:
     ans = None
     closed = None
     while True:
-        ans = msgbox.find_answer(ws, ask_id)
-        if ans is not None:
-            break
         closed = msgbox.find_close(ws, ask_id)
         if closed is not None:
+            break
+        ans = msgbox.find_answer(ws, ask_id)
+        if ans is not None:
             break
         left = end - time.monotonic()
         if left <= 0:
             break
         time.sleep(min(0.2, max(0.02, left)))
-    if ans is not None:
-        out = {"ask_id": ask_id, "answered": True, "used_default": False,
-               "answer_text": str(ans.get("text", ""))}
-        print(json.dumps(out, ensure_ascii=False))
-        return 0
     if closed is not None:
         msgbox.audit(ws, "ask_closed", msg_id=ask_id, task=tid)
         print(json.dumps({"ask_id": ask_id, "answered": False, "used_default": True,
                           "answer_text": "", "closed": True}, ensure_ascii=False))
+        return 0
+    if ans is not None:
+        out = {"ask_id": ask_id, "answered": True, "used_default": False,
+               "answer_text": str(ans.get("text", ""))}
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     if on_to == "continue":
         val = "" if dl == "continue" else default_raw
@@ -2252,6 +2266,10 @@ def _inbox_watch(ws, a, task: str, allow_other: bool) -> int:
     timeout = 240.0 if raw_to is None else float(raw_to)
     raw_iv = getattr(a, "interval", None)
     interval = 2.0 if raw_iv is None else float(raw_iv)
+    if not math.isfinite(timeout):
+        raise DabError("inbox --watch --timeout 必须是有限数字")
+    if not math.isfinite(interval):
+        raise DabError("inbox --watch --interval 必须是有限数字")
     if timeout < 0:
         timeout = 0.0
     if interval <= 0:
@@ -2259,12 +2277,36 @@ def _inbox_watch(ws, a, task: str, allow_other: bool) -> int:
     if allow_other:
         msgbox.audit(ws, "allow_other_task", cmd="inbox-watch", task=task)
     end = time.monotonic() + timeout
+    seen_bad_to: set[str] = set()      # 本进程内去重：同一坏 to/跨任务行每轮 watch 只记一次 audit
+    seen_cross_task: set[str] = set()
     try:
         while True:
-            msgs, cur, reset = msgbox.read_new(ws, "doubao")
-            msgs = [m for m in msgs if m.get("from") == "workbuddy"]
+            msgs, cur, reset, reset_reason = msgbox.read_new_ex(ws, "doubao")
+            kept = []
+            for m in msgs:
+                if m.get("from") != "workbuddy":
+                    continue
+                if m.get("to") != "doubao":
+                    mid_bad = str(m.get("id") or "")
+                    if mid_bad not in seen_bad_to:
+                        seen_bad_to.add(mid_bad)
+                        msgbox.audit(ws, "cross_task_reject", msg_id=m.get("id"), reason="bad_to",
+                                     got_to=m.get("to"), want_to="doubao", cmd="inbox-watch")
+                    continue
+                kept.append(m)
+            msgs = kept
             if task and not allow_other:
-                msgs = [m for m in msgs if m.get("task") == task]
+                kept2 = []
+                for m in msgs:
+                    if m.get("task") != task:
+                        mid_ct = str(m.get("id") or "")
+                        if mid_ct not in seen_cross_task:
+                            seen_cross_task.add(mid_ct)
+                            msgbox.audit(ws, "cross_task_reject", msg_id=m.get("id"), task=m.get("task"),
+                                         want=task, cmd="inbox-watch")
+                        continue
+                    kept2.append(m)
+                msgs = kept2
             if msgs:
                 if getattr(a, "ack", False):
                     for m in msgs:
@@ -2274,7 +2316,7 @@ def _inbox_watch(ws, a, task: str, allow_other: bool) -> int:
                 if getattr(a, "json", False):
                     print(json.dumps({"ws": str(ws), "task": task, "mode": "watch",
                                       "count": len(msgs), "messages": msgs, "cursor": cur,
-                                      "reset": reset}, ensure_ascii=False))
+                                      "reset": reset, "reset_reason": reset_reason}, ensure_ascii=False))
                 else:
                     print(f"[inbox] watch 新事件 {len(msgs)} 条（游标 offset={(cur or {}).get('offset', 0)}）")
                     for m in msgs:
@@ -2289,14 +2331,15 @@ def _inbox_watch(ws, a, task: str, allow_other: bool) -> int:
                     print(f"[inbox] watch 超时（{timeout:g}s）：无新事件")
                 return 2
             time.sleep(min(interval, max(0.02, left)))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"[inbox] watch 出错：{type(e).__name__}: {e}")
         return 1
 
 
 def cmd_inbox(a) -> int:
-    """v6.1：豆包侧收件箱（to_doubao）。默认只读不推进不写回执；--unread 折叠后未处理；
-    --new 游标之后新事件；--ack 才写 receipt 并推进豆包游标；--watch 等新事件。"""
+    """v6.1.1：豆包侧收件箱（to_doubao）。默认只读不推进不写回执；--unread 折叠后未处理；
+    --new 游标之后新事件（支持 --task 过滤，校验 to=doubao）；--ack 才写 receipt 并推进豆包游标；
+    --watch 等新事件。"""
     ws = ws_root(a.ws)
     task = str(getattr(a, "task", "") or "").strip()
     allow_other = bool(getattr(a, "allow_other_task", False))
@@ -2309,13 +2352,25 @@ def cmd_inbox(a) -> int:
     summary = msgbox.digest(ws, task=task)
     cur = msgbox.read_cursor(ws, "doubao") if box else {"offset": 0, "last_id": "", "updated": ""}
     reset = False
+    reset_reason = ""
     items: list[dict] = []
     mode = "all"
     if getattr(a, "new", False):
         mode = "new"
         if box:
-            items, cur, reset = msgbox.read_new(ws, "doubao")
-            items = [dict(m) for m in items if m.get("from") == "workbuddy"]
+            raw_new, cur, reset, reset_reason = msgbox.read_new_ex(ws, "doubao")
+            for m in raw_new:
+                if m.get("from") != "workbuddy":
+                    continue
+                if m.get("to") != "doubao":
+                    msgbox.audit(ws, "cross_task_reject", msg_id=m.get("id"), reason="bad_to",
+                                 got_to=m.get("to"), want_to="doubao", cmd="inbox-new")
+                    continue
+                if task and not allow_other and m.get("task") != task:
+                    msgbox.audit(ws, "cross_task_reject", msg_id=m.get("id"), task=m.get("task"),
+                                 want=task, cmd="inbox-new")
+                    continue
+                items.append(dict(m))
         if getattr(a, "unread", False):
             un = {m.get("id") for m in msgbox.unread(ws, "to_doubao", task=task,
                                                      allow_other_task=allow_other)}
@@ -2328,6 +2383,8 @@ def cmd_inbox(a) -> int:
         for m in idx["to_doubao"]:
             if m.get("from") != "workbuddy" or m.get("type") == "receipt":
                 continue
+            if m.get("to") != "doubao":
+                continue
             if task and m.get("task") != task:
                 continue
             it = dict(m)
@@ -2339,6 +2396,8 @@ def cmd_inbox(a) -> int:
             if not it.get("status"):
                 it["status"] = msgbox.derive_status(it, idx["replies"])
     acked = 0
+    old_off = (cur or {}).get("offset", 0)
+    cursor_warning = ""
     if getattr(a, "ack", False) and box:
         for m in items:
             if m.get("type") in ("receipt", "timeout"):
@@ -2346,19 +2405,27 @@ def cmd_inbox(a) -> int:
             if msgbox.write_receipt(ws, "doubao", m):
                 acked += 1
         cur = msgbox.advance_cursor(ws, "doubao")
+        blocked_by = str((cur or {}).get("blocked_by") or "")
+        if blocked_by and (cur or {}).get("offset", 0) <= old_off:
+            cursor_warning = (f"[inbox] WARNING: 游标未前进，被未处理消息 {blocked_by} 挡住"
+                              "（先处理该消息，或确认是否需 --allow-other-task）")
     if as_json:
         print(json.dumps({"ws": str(ws), "task": task, "mode": mode, "box": box,
                           "count": len(items), "messages": items, "summary": summary,
-                          "acked": acked, "cursor": cur, "reset": reset}, ensure_ascii=False))
+                          "acked": acked, "cursor": cur, "reset": reset,
+                          "reset_reason": reset_reason}, ensure_ascii=False))
         return 0
     if not box:
         print("[inbox] 无消息箱（旧工作区）：0 条")
         if getattr(a, "summary", False):
-            print("[inbox] 摘要：未读 0 ｜ 待回 ask 0 ｜ 未回执 0 ｜ URGENT 0")
+            print("[inbox] 摘要：未读 0 ｜ 待回 ask 0 ｜ 未回执 0 ｜ URGENT 累计 0（待处理 0）")
         return 0
+    if reset_reason:
+        print(f"[inbox] 游标已重置（{reset_reason}）：从 0 重放")
     if getattr(a, "summary", False):
         print(f"[inbox] 摘要：未读 {summary['unread']} ｜ 待回 ask {summary['pending_ask']} ｜ "
-              f"未回执 {summary['unacked']} ｜ URGENT {summary['urgent']}")
+              f"未回执 {summary['unacked']} ｜ URGENT 累计 {summary['urgent']}"
+              f"（待处理 {summary.get('pending_urgent', 0)}）")
     head = {"all": "消息", "new": "新事件", "unread": "未处理"}.get(mode, "消息")
     print(f"[inbox] {head} {len(items)} 条" + (f"（task={task}）" if task else "")
           + f" ｜ 游标 offset={(cur or {}).get('offset', 0)}")
@@ -2366,6 +2433,8 @@ def cmd_inbox(a) -> int:
         print(_msg_line(m, str(m.get("status", ""))))
     if getattr(a, "ack", False):
         print(f"[inbox] 已回执 {acked} 条；豆包游标 offset={(cur or {}).get('offset', 0)}")
+    if cursor_warning:
+        print(cursor_warning)
     return 0
 
 
@@ -2387,6 +2456,11 @@ def cmd_answer(a) -> int:
     if target is None or target.get("from") != "workbuddy":
         print(f"[answer] 找不到 WorkBuddy 发来的消息 {mid}（to_doubao）")
         return 1
+    if target.get("type") != "ask":
+        msgbox.audit(ws, "answer_reject", cmd="answer", msg_id=mid, reason="not_ask",
+                     got_type=target.get("type"), task=target.get("task"), want=task)
+        print(f"[answer] 目标 {mid} 类型为 {target.get('type')}，仅可答复 ask → 拒绝（rc=1）")
+        return 1
     if task and target.get("task") != task:
         if not allow_other:
             msgbox.audit(ws, "cross_task_reject", cmd="answer", msg_id=mid,
@@ -2396,6 +2470,11 @@ def cmd_answer(a) -> int:
             return 1
         msgbox.audit(ws, "allow_other_task", cmd="answer", msg_id=mid,
                      task=target.get("task"), want=task)
+    if msgbox.find_close(ws, mid) is not None:
+        msgbox.audit(ws, "answer_after_close", cmd="answer", msg_id=mid,
+                     task=target.get("task", ""), want=task)
+        print(f"[answer] 消息 {mid} 已关闭（close），不能再答复 → 拒绝（rc=1）")
+        return 1
     old = msgbox.find_answer(ws, mid)
     if old is not None:
         print(f"[answer] 警告：{mid} 已答过（answer {old.get('id')}，{old.get('ts')}）→ 不重复追加（rc=1）")
@@ -2407,6 +2486,10 @@ def cmd_answer(a) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[answer] 写入消息箱失败：{e}")
         return 2
+    if res.get("duplicate"):
+        oldmsg = res.get("msg") or {}
+        print(f"[answer] 警告：{mid} 已答过（并发幂等命中 answer {oldmsg.get('id')}）→ 不重复追加（rc=1）")
+        return 1
     amsg = res["msg"]
     try:
         msgbox.advance_cursor(ws, "doubao")
@@ -2457,6 +2540,23 @@ def cmd_notify(a) -> int:
                 if not any(msgbox.has_reply(ws, mid0, rt) for rt in ("answer", "close", "timeout")):
                     reply_to = mid0
                     break
+    if mtype == "close":
+        def _reject_notify(reason: str, detail: str) -> int:
+            msgbox.audit(ws, "notify_reject", cmd="notify", reason=reason, msg_id=reply_to,
+                         task=tid, want_type="close")
+            print(f"[notify] close 被拒绝：{detail}（rc=1）")
+            return 1
+        if not reply_to:
+            return _reject_notify("no_open_ask", f"任务 {tid} 找不到未关闭的 ask（可用 --reply-to 指定）")
+        target = msgbox.find_by_id(ws, "to_doubao", reply_to)
+        if target is None or target.get("from") != "workbuddy":
+            return _reject_notify("reply_to_not_found", f"reply_to {reply_to} 不存在或不是 WorkBuddy 发来的消息")
+        if target.get("type") != "ask":
+            return _reject_notify("reply_to_not_ask", f"reply_to {reply_to} 类型为 {target.get('type')}，只能关闭 ask")
+        if str(target.get("task", "")) != tid:
+            return _reject_notify("cross_task", f"reply_to {reply_to} 属于任务 {target.get('task')}，与 --task {tid} 不符")
+        if msgbox.has_reply(ws, reply_to, "close"):
+            return _reject_notify("already_closed", f"ask {reply_to} 已经关闭过")
     msg = msgbox.make_msg("doubao", tid, mtype, text, reply_to=reply_to, urgency=urg)
     try:
         res = msgbox.append(ws, msg)
@@ -3620,6 +3720,14 @@ def cmd_doctor(a) -> int:
 
 
 # ----------------------------------------------------------------------------- main
+def _arg_float(s: str) -> float:
+    """argparse 数值参数：非数字给中文 ArgumentTypeError（仍 rc=2）；nan/inf 交由命令层报 rc=1。"""
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"需要数字，收到 {s!r}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dab.py", description="协同调度器（豆包中枢 → WorkBuddy；已剔除 Loomy）")
     p.add_argument("--version", action="version", version=VERSION_LINE)
@@ -3785,7 +3893,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--text", required=True)
     s.add_argument("--default", default="", help="超时默认：<值>|continue|blocked（仅 --on-timeout blocked 时可省略）")
     s.add_argument("--options", default="", help="可选项，用 | 分隔，例如 \"A|B\"")
-    s.add_argument("--timeout", type=float, default=90.0, help="等答秒数（默认 90，硬上限 600）")
+    s.add_argument("--timeout", type=_arg_float, default=90.0, help="等答秒数（默认 90，硬上限 600）")
     s.add_argument("--on-timeout", default="", dest="on_timeout", choices=("", "continue", "blocked"),
                    help="超时动作：continue（按 default 继续，rc=0）/ blocked（写 blocked DONE，rc=3）")
     s.add_argument("--urgency", default="normal", choices=("info", "normal", "urgent"))
@@ -3802,8 +3910,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-other-task", action="store_true", dest="allow_other_task",
                    help="显式放行其他 task 的消息（必记 audit）")
     s.add_argument("--watch", action="store_true", help="等待新事件（rc=0 有新事件 / rc=2 超时 / rc=1 错误）")
-    s.add_argument("--timeout", type=float, default=240.0, help="--watch 最长等待秒数（默认 240）")
-    s.add_argument("--interval", type=float, default=2.0, help="--watch 轮询间隔秒数（默认 2）")
+    s.add_argument("--timeout", type=_arg_float, default=240.0, help="--watch 最长等待秒数（默认 240）")
+    s.add_argument("--interval", type=_arg_float, default=2.0, help="--watch 轮询间隔秒数（默认 2）")
     s.set_defaults(func=cmd_inbox)
 
     s = sub.add_parser("answer", help="豆包答复 WorkBuddy 的 ask（默认只写文件；--live 可选投递）")

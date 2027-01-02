@@ -191,30 +191,83 @@ def make_msg(from_agent: str, task: str, mtype: str, text: str, reply_to: str = 
     }
 
 
+MAX_ID_BYTES = 256
+MAX_TASK_CHARS = 120
+MAX_DEFAULT_CHARS = 100
+
+
+def _jline(obj: dict) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _jbytes(obj: dict) -> int:
+    return len(_jline(obj).encode("utf-8"))
+
+
 def _encode_fit(msg: dict):
-    """序列化为单行 JSON，保证 ≤2KB（超长 text 截断）。返回 (msg, line, truncated)。"""
+    """序列化为单行 JSON，保证 ≤2KB 且始终是合法 JSON。
+    - id / reply_to 过长 fail-fast（抛 ValueError，避免截断破坏幂等/答复匹配）；
+    - task 超长截到 120 字符并标记 truncated；
+    - text 按 UTF-8 字节预算精确截断（追加 …），不劈坏多字节字符；
+    - 仍超限时依次清空 meta/options、截断 default；再超限抛错不落盘。
+    返回 (msg, line, truncated)。"""
     m = dict(msg)
-    line = json.dumps(m, ensure_ascii=False)
-    if len(line.encode("utf-8")) <= MAX_LINE_BYTES:
-        return m, line, False
-    text = str(m.get("text", ""))
     truncated = False
-    while len(line.encode("utf-8")) > MAX_LINE_BYTES and text:
-        cut = max(1, len(text) // 4)
-        text = text[:-cut]
+    for key in ("id", "reply_to"):
+        val = str(m.get(key, "") or "")
+        if len(val.encode("utf-8")) > MAX_ID_BYTES:
+            raise ValueError(f"{key} 过长（{len(val.encode('utf-8'))} 字节 > {MAX_ID_BYTES}），拒绝写入")
+    task = str(m.get("task", "") or "")
+    if len(task) > MAX_TASK_CHARS:
+        m["task"] = task[:MAX_TASK_CHARS - 1] + "…"
         truncated = True
-        m["text"] = text.rstrip() + "…"
-        line = json.dumps(m, ensure_ascii=False)
+    line = _jline(m)
+    if len(line.encode("utf-8")) <= MAX_LINE_BYTES:
+        return m, line, truncated
+    orig_text = str(m.get("text", "") or "")
+    # 先看其余字段能否装下（必要时清 meta/options、截 default）
+    m["text"] = ""
+    if _jbytes(m) > MAX_LINE_BYTES:
+        if m.get("meta") or m.get("options"):
+            m["meta"] = {}
+            m["options"] = []
+            truncated = True
+        if len(str(m.get("default", "") or "")) > MAX_DEFAULT_CHARS:
+            m["default"] = str(m.get("default", ""))[:MAX_DEFAULT_CHARS]
+            truncated = True
+        if _jbytes(m) > MAX_LINE_BYTES:
+            raise ValueError("消息编码后超过 2KB（非正文字段过长），拒绝写入")
+    # 精确按 UTF-8 字节预算截正文：二分最大前缀 + …
+    if orig_text:
+        m["text"] = orig_text
+        if _jbytes(m) <= MAX_LINE_BYTES:
+            line = _jline(m)
+            return m, line, truncated
+        truncated = True
+        lo, hi = 0, len(orig_text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand = orig_text[:mid].rstrip()
+            m["text"] = (cand + "…") if cand else "…"
+            if _jbytes(m) <= MAX_LINE_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        cand = orig_text[:lo].rstrip()
+        m["text"] = (cand + "…") if cand else "…"
+        if _jbytes(m) > MAX_LINE_BYTES:
+            # 极端：预算连省略号都放不下 → 放弃正文但要保证合法
+            m["text"] = ""
+            if _jbytes(m) > MAX_LINE_BYTES:
+                raise ValueError("消息编码后超过 2KB，拒绝写入")
+    line = _jline(m)
     if len(line.encode("utf-8")) > MAX_LINE_BYTES:
-        # 极端情况：其它字段太大 → 清空 meta/options
-        m["meta"] = {}
-        m["options"] = []
-        if len(line := json.dumps(m, ensure_ascii=False).encode("utf-8")) > MAX_LINE_BYTES:
-            m["text"] = m.get("text", "")[:200]
-            m["default"] = str(m.get("default", ""))[:100]
-        line = json.dumps(m, ensure_ascii=False)
-    if len(line.encode("utf-8")) > MAX_LINE_BYTES:
-        line = line.encode("utf-8")[:MAX_LINE_BYTES - 3].decode("utf-8", "ignore") + "…"
+        raise ValueError("消息编码后超过 2KB，拒绝写入")
+    try:
+        if not isinstance(json.loads(line), dict):
+            raise ValueError("not dict")
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"消息序列化自校验失败：{e}") from e
     return m, line, truncated
 
 
@@ -265,7 +318,7 @@ def maybe_rotate(p: Path, max_lines: int | None = None, max_age_days: float | No
 
 
 def _file_entries(p: Path):
-    """逐行解析 jsonl，返回 [(start_off, end_off, obj|None)]；坏行 obj=None。文件不存在返回 []。"""
+    """逐行解析 jsonl，返回 [(start_off, end_off, obj|None)]；坏行 obj=None 并 audit bad_line。文件不存在返回 []。"""
     out = []
     try:
         raw = Path(p).read_bytes()
@@ -273,18 +326,29 @@ def _file_entries(p: Path):
         return out
     pos = 0
     n = len(raw)
+    p = Path(p)
     while pos < n:
         nl = raw.find(b"\n", pos)
         end = n if nl == -1 else nl + 1
         chunk = raw[pos:end].strip()
         obj = None
+        bad = ""
         if chunk:
             try:
                 d = json.loads(chunk.decode("utf-8", "replace"))
                 if isinstance(d, dict):
                     obj = d
+                else:
+                    bad = "not_object"
+            except Exception as e:  # noqa: BLE001
+                bad = type(e).__name__
+        if bad:
+            try:
+                ws = p.parent.parent
+                audit_once(ws, "bad_line", f"{p.name}:{pos}", file=p.name, offset=pos,
+                           reason=bad, snippet=chunk.decode("utf-8", "replace")[:80])
             except Exception:  # noqa: BLE001
-                obj = None
+                pass
         out.append((pos, end, obj))
         pos = end
     return out
@@ -370,10 +434,10 @@ def derive_status(m: dict, replies: dict) -> str:
     types = [r.get("type") for r in reps]
     tp = m.get("type")
     if tp == "ask":
-        if "answer" in types:
-            return "answered"
         if "close" in types:
             return "closed"
+        if "answer" in types:
+            return "answered"
         if "timeout" in types:
             return "timeout"
         if "receipt" in types:
@@ -439,17 +503,20 @@ def unread(ws, which: str, task: str = "", allow_other_task: bool = False,
 
 def digest(ws, task: str = "") -> dict:
     """消息箱概况（只读、不创建目录）：供 board / escort --inbox / wait / inbox --summary 用。
-    task 非空时只统计该任务的消息与 URGENT 行。"""
+    task 非空时只统计该任务的消息与 URGENT 行。
+    urgent=URGENT 历史累计条数；pending_urgent=其中仍处于未处理（unread）的条数。"""
     ws = Path(ws)
     b = box_dir(ws)
     if not b.is_dir():
-        return {"box": False, "unread": 0, "pending_ask": 0, "unacked": 0, "urgent": 0}
+        return {"box": False, "unread": 0, "pending_ask": 0, "unacked": 0, "urgent": 0, "pending_urgent": 0}
     items = unread(ws, "to_doubao", task="", allow_other_task=True, audit_cross=False)
     if task:
         items = [it for it in items if it.get("task") == task]
     pending_ask = sum(1 for it in items if it.get("type") == "ask")
     unacked = sum(1 for it in items if it.get("type") != "ask")
+    unread_ids = {str(it.get("id")) for it in items if it.get("id")}
     urgent_n = 0
+    pending_urgent_ids = set()
     up = b / URGENT_NAME
     if up.exists():
         try:
@@ -463,10 +530,13 @@ def digest(ws, task: str = "") -> dict:
                 if task and d.get("task") != task:
                     continue
                 urgent_n += 1
+                mid = str(d.get("msg_id") or "")
+                if mid and mid in unread_ids:
+                    pending_urgent_ids.add(mid)
         except OSError:
             pass
     return {"box": True, "unread": pending_ask + unacked, "pending_ask": pending_ask,
-            "unacked": unacked, "urgent": urgent_n}
+            "unacked": unacked, "urgent": urgent_n, "pending_urgent": len(pending_urgent_ids)}
 
 
 # ----------------------------------------------------------------------------- 追加写入
@@ -491,10 +561,23 @@ def append(ws, msg: dict) -> dict:
             p = file_path(ws, which)
             if maybe_rotate(p):
                 audit(ws, "rotate", file=p.name)
-            for old in all_msgs(ws, which):
+            existing = all_msgs(ws, which)
+            for old in existing:
                 if old.get("id") == m.get("id"):
                     audit(ws, "duplicate", msg_id=m.get("id"), file=p.name, task=m.get("task"), type=mtype)
                     return {"msg": old, "written": False, "duplicate": True, "truncated": trunc}
+            # 业务唯一性：同文件内 receipt/answer 对同一 reply_to 只保留第一条（锁内判定，防并发重复）
+            if mtype in ("receipt", "answer") and m.get("reply_to"):
+                for old in existing:
+                    if (old.get("type") == mtype and old.get("from") == frm
+                            and old.get("reply_to") == m.get("reply_to")):
+                        try:
+                            audit_once(ws, "unique_reply", f"{mtype}:{frm}:{m.get('reply_to')}",
+                                       existing_id=old.get("id"), rejected_id=m.get("id"),
+                                       reply_to=m.get("reply_to"), task=m.get("task"), type=mtype)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"msg": old, "written": False, "duplicate": True, "truncated": trunc}
             with open(p, "a", encoding="utf-8", newline="\n") as f:
                 f.write(line + "\n")
                 f.flush()
@@ -603,43 +686,93 @@ def _cursor_zero() -> dict:
     return {"offset": 0, "last_id": "", "updated": ""}
 
 
-def read_cursor(ws, agent: str) -> dict:
-    """读游标（只读）。缺失/损坏 → 归零并记 audit（cursor_reset）；offset 超过活动文件长度 → 归零。"""
+def _line_id_before_offset(raw: bytes, offset: int) -> str:
+    """返回 offset 之前最后一个可解析消息行的 id（跳过尾随坏行）；找不到返回 ''。"""
+    end = offset
+    while end > 0:
+        if raw[end - 1:end] == b"\n":
+            end -= 1
+        if end <= 0:
+            break
+        start = raw.rfind(b"\n", 0, end) + 1
+        chunk = raw[start:end].strip()
+        if chunk:
+            try:
+                d = json.loads(chunk.decode("utf-8", "replace"))
+                if isinstance(d, dict) and d.get("id"):
+                    return str(d.get("id"))
+            except Exception:  # noqa: BLE001
+                pass
+        end = start
+    return ""
+
+
+def _read_cursor_ex(ws, agent: str):
+    """读游标并校验：返回 (cur, reset_reason)。校验顺序：corrupt → offset_overflow → offset_not_boundary → last_id。"""
     ws = Path(ws)
     b = box_dir(ws)
     if not b.is_dir():
-        return _cursor_zero()
+        return _cursor_zero(), ""
     cp = cursor_path(ws, agent)
     cur = _cursor_zero()
     if cp.exists():
         try:
             d = json.loads(cp.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("not dict")
             off = int(d.get("offset", 0))
             if off < 0:
                 raise ValueError("offset<0")
-            cur = {"offset": off, "last_id": str(d.get("last_id", "")), "updated": str(d.get("updated", ""))}
+            cur = {"offset": off, "last_id": str(d.get("last_id", "") or ""),
+                   "updated": str(d.get("updated", "") or "")}
         except Exception as e:  # noqa: BLE001
             audit(ws, "cursor_reset", agent=agent, reason="corrupt", error=f"{type(e).__name__}: {e}")
-            return _cursor_zero()
+            return _cursor_zero(), "corrupt"
     which = "to_workbuddy" if agent == "workbuddy" else "to_doubao"
     p = file_path(ws, which)
-    size = p.stat().st_size if p.exists() else 0
+    raw = b""
+    if p.exists():
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            raw = b""
+    size = len(raw)
     if cur["offset"] > size:
         audit(ws, "cursor_reset", agent=agent, reason="offset_overflow", offset=cur["offset"], size=size)
-        return _cursor_zero()
-    if cur["offset"] > 0 and p.exists():
-        with open(p, "rb") as f:
-            raw = f.read()
-        if cur["offset"] > len(raw) or (cur["offset"] <= len(raw) and raw[cur["offset"] - 1:cur["offset"]] != b"\n"):
-            audit(ws, "cursor_reset", agent=agent, reason="offset_not_boundary", offset=cur["offset"])
-            return _cursor_zero()
-    return cur
+        return _cursor_zero(), "offset_overflow"
+    if cur["offset"] > 0:
+        off = cur["offset"]
+        if off > len(raw) or raw[off - 1:off] != b"\n":
+            audit(ws, "cursor_reset", agent=agent, reason="offset_not_boundary", offset=off)
+            return _cursor_zero(), "offset_not_boundary"
+        lid = cur["last_id"]
+        actual = _line_id_before_offset(raw, off)
+        if not lid:
+            audit(ws, "cursor_reset", agent=agent, reason="last_id_missing", offset=off, actual_id=actual)
+            return _cursor_zero(), "last_id_missing"
+        if not actual or actual != lid:
+            audit(ws, "cursor_reset", agent=agent, reason="last_id_mismatch", offset=off,
+                  expected_last_id=lid, actual_id=actual)
+            return _cursor_zero(), "last_id_mismatch"
+    return cur, ""
+
+
+def read_cursor(ws, agent: str) -> dict:
+    """读游标（只读）。缺失/损坏/越界/非换行边界/last_id 不一致 → 归零并记 audit（cursor_reset）。"""
+    return _read_cursor_ex(ws, agent)[0]
 
 
 def write_cursor(ws, agent: str, offset: int, last_id: str = "") -> dict:
     ws = Path(ws)
+    off = int(offset)
+    lid = str(last_id or "").strip()
+    if off < 0:
+        off = 0
+    if off > 0 and not lid:
+        audit(ws, "cursor_reset", agent=agent, reason="last_id_missing", offset=off)
+        off, lid = 0, ""
     b = ensure_box(ws)
-    data = {"offset": int(offset), "last_id": str(last_id or ""), "updated": _iso()}
+    data = {"offset": off, "last_id": lid, "updated": _iso()}
     with file_lock(b):
         cp = cursor_path(ws, agent)
         tmp = cp.with_name(cp.name + f".tmp.{os.getpid()}")
@@ -661,26 +794,28 @@ def write_cursor(ws, agent: str, offset: int, last_id: str = "") -> dict:
     return data
 
 
-def read_new(ws, agent: str):
-    """读游标之后的「新事件」。返回 (msgs, cur, reset)；不推进游标。"""
+def read_new_ex(ws, agent: str):
+    """读游标之后的「新事件」。返回 (msgs, cur, reset, reset_reason)；不推进游标。"""
     ws = Path(ws)
-    cur = read_cursor(ws, agent)
+    cur, reason = _read_cursor_ex(ws, agent)
     which = "to_workbuddy" if agent == "workbuddy" else "to_doubao"
     p = file_path(ws, which)
     if not p.exists():
-        return [], cur, False
-    reset = False
+        return [], cur, bool(reason), reason
     try:
         raw = p.read_bytes()
     except OSError:
-        return [], cur, reset
+        return [], cur, bool(reason), reason
     off = cur["offset"]
+    reset = bool(reason)
     if off > len(raw):
         off = 0
         reset = True
+        reason = reason or "offset_overflow"
     if off > 0 and raw[off - 1:off] != b"\n":
         off = 0
         reset = True
+        reason = reason or "offset_not_boundary"
     msgs = []
     # 解析 offset 之后的片段（直接按行切，不依赖整文件 _file_entries，避免前面坏行影响）
     pos = off
@@ -690,16 +825,31 @@ def read_new(ws, agent: str):
         end = n if nl == -1 else nl + 1
         chunk = raw[pos:end].strip()
         if chunk:
+            bad = ""
             try:
                 d = json.loads(chunk.decode("utf-8", "replace"))
                 if isinstance(d, dict):
                     msgs.append(d)
-            except Exception:  # noqa: BLE001
-                pass
+                else:
+                    bad = "not_object"
+            except Exception as e:  # noqa: BLE001
+                bad = type(e).__name__
+            if bad:
+                try:
+                    audit_once(ws, "bad_line", f"{p.name}:{pos}", file=p.name, offset=pos,
+                               reason=bad, snippet=chunk.decode("utf-8", "replace")[:80])
+                except Exception:  # noqa: BLE001
+                    pass
         pos = end
     if reset:
         cur = dict(cur)
         cur["offset"] = off
+    return msgs, cur, reset, reason
+
+
+def read_new(ws, agent: str):
+    """读游标之后的「新事件」。返回 (msgs, cur, reset)；不推进游标。"""
+    msgs, cur, reset, _reason = read_new_ex(ws, agent)
     return msgs, cur, reset
 
 
@@ -712,26 +862,35 @@ def _cursor_consumed(m: dict, replies: dict, agent: str) -> bool:
         return any(r.get("type") == "receipt" and r.get("from") == "workbuddy" for r in reps)
     if tp == "timeout" and m.get("from") == "workbuddy":
         return True
+    if tp == "ask" and m.get("from") == "workbuddy":
+        # 超时 ask（continue/blocked 均写 from=workbuddy,type=timeout）视为已消费
+        if any(r.get("type") == "timeout" and r.get("from") == "workbuddy" for r in reps):
+            return True
     return any(r.get("from") == "doubao" and r.get("type") in ("receipt", "answer", "close") for r in reps)
 
 
 def advance_cursor(ws, agent: str) -> dict:
     """按「事件折叠」推进游标：只越过已处理（receipt/answer/close/timeout）的最长前缀，遇到未处理即停。
-    游标写加锁 + 原子替换。返回新游标。"""
+    游标写加锁 + 原子替换。返回新游标（附 blocked_by：卡住游标的第一条未处理消息 id，全部消费时为空串）。"""
     ws = Path(ws)
     b = box_dir(ws)
     if not b.is_dir():
-        return _cursor_zero()
+        data = _cursor_zero()
+        data["blocked_by"] = ""
+        return data
     idx = build_index(ws)
     which = "to_workbuddy" if agent == "workbuddy" else "to_doubao"
     p = file_path(ws, which)
-    offset, last_id = 0, ""
+    offset, last_id, blocked_by = 0, "", ""
     for _, end, m in _file_entries(p) if p.exists() else []:
         if m is None:
             offset = end
             continue
         if not _cursor_consumed(m, idx["replies"], agent):
+            blocked_by = str(m.get("id") or "")
             break
         offset = end
-        last_id = m.get("id", "")
-    return write_cursor(ws, agent, offset, last_id)
+        last_id = str(m.get("id") or "")
+    data = write_cursor(ws, agent, offset, last_id)
+    data["blocked_by"] = blocked_by
+    return data

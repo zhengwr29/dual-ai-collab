@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""version.py —— dual-ai-collab 单一版本源（v6.0 起；v6.1.0 起含双向消息箱）。
+"""version.py —— dual-ai-collab 单一版本源（v6.0 起；v6.1.0 起含双向消息箱；v6.1.1 联合测试缺陷修复）。
 
 所有脚本从这里取版本号，禁止在各脚本/文档里再各自硬编码一份：
   - __version__  ：技能包版本
@@ -8,7 +8,7 @@
   - WB_MIN       ：最低兼容 WorkBuddy 版本
 """
 
-__version__ = "6.1.0"
+__version__ = "6.1.1"
 WB_TESTED = "5.14.3"
 WB_MIN = "5.14.2"
 

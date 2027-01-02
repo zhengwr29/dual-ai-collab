@@ -750,7 +750,7 @@ WB 复核 `WB确认_v48.md` 结论：**P1-1、P1-2、P2-1~P2-6 全部闭合，�
 
 ---
 
-## 十、v6.1.0：双向消息箱（check / say / ask / inbox / answer / notify，2027-01-02）
+## 十、v6.1.0 双向消息箱（check / say / ask / inbox / answer / notify，2027-01-02；v6.1.1 修复见 10.4）
 
 方案：`双智能体_v6.1_双向协同升级方案_v2`（消息层先升级，唤醒留后续）。实现：新增 `scripts\msgbox.py`（仅标准库）+ `dab.py` 六个子命令 + 既有命令衔接；不动正式目录、不建定时任务、不操作真实 WorkBuddy 窗口。
 
@@ -786,7 +786,14 @@ WB 复核 `WB确认_v48.md` 结论：**P1-1、P1-2、P2-1~P2-6 全部闭合，�
 - 衔接：`send`/`push --live` 成功自动记 `assign`（同任务去重，`assign_exists`）；`abort/revise` 记 `stop`；`board` 增只读提示行 + `--json.msgbox`；`escort --inbox` 增 `[inbox]` 提示行（只读）；`wait` 超时前提示待回 ask（不改 rc）；`report.jsonl`/DONE/verify/collect/原子闸/`dab.py ack` 保持。
 - 错 task：`inbox/check --task` 与 `answer --task` 不符即拒收/拒答并记 `cross_task_reject`；`--allow-other-task` 仅 inbox/check/answer 支持且必记 `allow_other_task`。
 
-### 10.3 版本与测试
+### 10.3 版本与测试（v6.1.0）
 
 - `version.py` → `6.1.0`；`SKILL.md`（≤8KB）增消息箱入口；`references\操作手册.md` 增第十节；`run_all_tests.ps1` 编译含 `msgbox.py`，离线套件 17→18（新增 `tests\test_v6_1_offline.py`，A–J 十段覆盖方案 v2 §7 验收 8 条 + 衔接/版本/文档/`v6.0.1` 预检语义）。
 - 手测：`python -X utf8 scripts\tests\test_v6_1_offline.py`（全离线、打桩 `_bridge_send`，不碰真实窗口）。
+
+### 10.4 v6.1.1 联合测试缺陷修复（2027-01-02）
+
+- 版本：`version.py` → `6.1.1`；`tests\test_v6_1_offline.py` 增 K 段 38 项回归（版本断言同步 6.1.1；离线套件仍 18 套件）。
+- `msgbox.py`：`MAX_ID_BYTES=256`/`MAX_TASK_CHARS=120`/`MAX_DEFAULT_CHARS=100`；`_encode_fit` 重写（id/reply_to 超长 fail-fast；task 截 120；meta/options 清空；default 截 100；text UTF-8 字节精确二分截断；落盘前 JSON 自校验）；`bad_line` audit_once；`unique_reply` 锁内业务判重（receipt/answer 同 reply_to）；`derive_status` close 优先；游标 `last_id` 校验（`last_id_missing`/`last_id_mismatch`）、`write_cursor` 防呆、`read_new_ex` 返回 `reset_reason`；超时 ask 视为已消费；`advance_cursor` 返回 `blocked_by`；`digest` 增 `pending_urgent`。
+- `dab.py`：`inbox --new` 支持 `--task` 过滤 + bad_to 审计；`--new --ack` 游标被挡 WARNING；`answer` 仅 ask、close 后拒答、并发重复 rc=1；`cmd_ask` 等待 close 优先、options 保序去重、default 不在 options 仅 WARNING、timeout/interval 的 `math.isfinite` 校验（rc=1）与 argparse 中文类型错误（rc=2）；`notify close` 轻量校验（no_open_ask/reply_to_not_found/reply_to_not_ask/cross_task/already_closed）；`board`/`escort --inbox` 文案改为 `URGENT 累计 N（待处理 P）`。
+- 会签依据：`_联合测试_v61\outbox\workbuddy\T20270102-003_会签_v611.md`（D1–D8 + S1–S5）；返回码速查见 `references\操作手册.md` 10.5。
