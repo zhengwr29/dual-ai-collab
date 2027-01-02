@@ -420,7 +420,7 @@ def main():
         buf = io.StringIO()
         fth.start()
         with contextlib.redirect_stdout(buf):
-            rcD1 = dab.cmd_escort(argparse.Namespace(ws=str(wsE), tid=tidE, timeout=1.9, interval=0.1,
+            rcD1 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE), tid=tidE, timeout=1.9, interval=0.1,
                                                      max_nudges=2, stuck_sec=0.6, auto_stop=False, report_stale_sec=0))
         outD1 = buf.getvalue()
         fth.join(timeout=3)
@@ -440,7 +440,7 @@ def main():
         bridge.wb_reply_ready = lambda st: False
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcD2 = dab.cmd_escort(argparse.Namespace(ws=str(wsE2), tid=tidE2, timeout=1.5, interval=0.1,
+            rcD2 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE2), tid=tidE2, timeout=1.5, interval=0.1,
                                                      max_nudges=2, stuck_sec=0.4, auto_stop=False, report_stale_sec=0))
         outD2 = buf.getvalue()
         check("D2 无报告且页面静止 → 告警恰好一次", outD2.count("疑似卡住") == 1 and rcD2 == 2, f"rc={rcD2} " + outD2[-500:])
@@ -464,7 +464,7 @@ def main():
         bridge.get_state = st_changing
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcD3 = dab.cmd_escort(argparse.Namespace(ws=str(wsE3), tid=tidE3, timeout=1.5, interval=0.1,
+            rcD3 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE3), tid=tidE3, timeout=1.5, interval=0.1,
                                                      max_nudges=2, stuck_sec=0, auto_stop=True, report_stale_sec=0.5))
         outD3 = buf.getvalue()
         check("D3 页面变化+报告停滞 → 预警恰好一次", outD3.count("报告停滞") == 1, outD3[-600:])
@@ -494,7 +494,7 @@ def main():
         t_ref6["t"] = time.time()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcD6 = dab.cmd_escort(argparse.Namespace(ws=str(wsE6), tid=tidE6, timeout=0.85, interval=0.05,
+            rcD6 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE6), tid=tidE6, timeout=0.85, interval=0.05,
                                                      max_nudges=2, stuck_sec=0, auto_stop=True, report_stale_sec=0.4))
         outD6 = buf.getvalue()
         check("D6 空闲 0.6s 后转忙仅 0.25s（<0.4s 阈值）→ 不误报报告停滞、不停手",
@@ -520,7 +520,7 @@ def main():
         buf = io.StringIO()
         fth7.start()
         with contextlib.redirect_stdout(buf):
-            rcD7 = dab.cmd_escort(argparse.Namespace(ws=str(wsE7), tid=tidE7, timeout=0.8, interval=0.05,
+            rcD7 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE7), tid=tidE7, timeout=0.8, interval=0.05,
                                                      max_nudges=2, stuck_sec=0, auto_stop=False, report_stale_sec=0))
         outD7 = buf.getvalue()
         fth7.join(timeout=2)
@@ -549,7 +549,7 @@ def main():
         buf = io.StringIO()
         fth8.start()
         with contextlib.redirect_stdout(buf):
-            rcD8 = dab.cmd_escort(argparse.Namespace(ws=str(wsE8), tid=tidE8, timeout=0.95, interval=0.05,
+            rcD8 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE8), tid=tidE8, timeout=0.95, interval=0.05,
                                                      max_nudges=2, stuck_sec=0, auto_stop=False, report_stale_sec=0))
         outD8 = buf.getvalue()
         fth8.join(timeout=2)
@@ -616,7 +616,7 @@ def main():
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcR = dab.cmd_revise(argparse.Namespace(ws=str(wsR), tid=tidR, brief=str(briefR), title="",
+            rcR = dab.cmd_revise(argparse.Namespace(chat="测试会话", ws=str(wsR), tid=tidR, brief=str(briefR), title="",
                                                     reason="并发改名测试", out="", deadline_min=0, min_rows=0,
                                                     priority="", stop=False, live=False, force=False))
         outR = buf.getvalue()

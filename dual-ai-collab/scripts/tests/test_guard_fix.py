@@ -54,7 +54,7 @@ def main():
     else:
         check("A1 非 Windows 返回空", kw == {}, str(kw))
 
-    # ---- 2. 冷却退避：端口始终不开时不反复杀 ----
+    # ---- 2. 冷却退避：端口始终不开时不反复杀（v6.0：必须显式 relaunch=True 才会杀/拉） ----
     calls = {"kill": 0, "launch": 0}
     orig = (b.find_page, b._kill, b._launch, b.time.sleep)
     try:
@@ -64,26 +64,39 @@ def main():
         b.time.sleep = lambda s: None
         b._RELAUNCH_BLOCK.clear()
 
-        ok, why = b.ensure_agent("workbuddy", timeout=0.05)
-        check("B1 首次掉线会杀旧进程并拉起一次", (not ok) and calls == {"kill": 1, "launch": 1}, f"{ok} {why} {calls}")
+        # v6.0（P0-2）新增：默认 relaunch=False —— 不杀不拉、不进冷却，只报端口未开
+        ok0, why0 = b.ensure_agent("workbuddy", timeout=0.05)
+        check("D0 默认 ensure_agent（不传 relaunch）不杀不拉、不冷却",
+              (not ok0) and "未开" in why0 and calls == {"kill": 0, "launch": 0} and not b._RELAUNCH_BLOCK,
+              f"{ok0} {why0} {calls}")
+
+        # 仅显式 relaunch=True（guard / status --repair 路径）才允许杀旧进程并拉起
+        ok, why = b.ensure_agent("workbuddy", relaunch=True, timeout=0.05)
+        check("B1 显式 relaunch=True 首次掉线会杀旧进程并拉起一次", (not ok) and calls == {"kill": 1, "launch": 1}, f"{ok} {why} {calls}")
         ts, n = b._RELAUNCH_BLOCK.get("workbuddy", (0, 0))
         check("B2 首次失败进入冷却(300s)，失败计数=1", n == 1 and 290 < ts - time.time() <= 301, f"n={n} left={ts - time.time():.1f}")
 
-        ok2, why2 = b.ensure_agent("workbuddy", timeout=0.05)
+        ok2, why2 = b.ensure_agent("workbuddy", relaunch=True, timeout=0.05)
         check("B3 冷却期内不再杀不再拉", (not ok2) and calls == {"kill": 1, "launch": 1} and "冷却中" in why2, f"{ok2} {why2} {calls}")
 
         b._RELAUNCH_BLOCK["workbuddy"] = (time.time() - 1, 1)
-        ok3, why3 = b.ensure_agent("workbuddy", timeout=0.05)
+        ok3, why3 = b.ensure_agent("workbuddy", relaunch=True, timeout=0.05)
         check("B4 冷却到期再试失败后冷却翻倍(600s)", calls["kill"] == 2 and b._RELAUNCH_BLOCK["workbuddy"][1] == 2 and "600" in why3, why3)
 
         b._RELAUNCH_BLOCK["workbuddy"] = (time.time() - 1, 2)
-        ok4, why4 = b.ensure_agent("workbuddy", timeout=0.05)
+        ok4, why4 = b.ensure_agent("workbuddy", relaunch=True, timeout=0.05)
         check("B5 连续 3 次失败转 6 小时长暂停", calls["kill"] == 3 and "6 小时" in why4, why4)
 
         # ---- 3. 在线后冷却清零 ----
+        # v6.0（P1-1）：ensure_agent 就绪判定改用 check().ok → 打桩 check 返回 ready
+        orig_check0 = b.check
         b.find_page = lambda ag: {"webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/x"}
-        ok5, why5 = b.ensure_agent("workbuddy")
-        check("C1 页面在线→直接返回并清掉冷却", ok5 and why5 == "在线" and "workbuddy" not in b._RELAUNCH_BLOCK, f"{ok5} {why5}")
+        b.check = lambda ag: {"ok": True, "stage": "ready", "detail": "打桩就绪"}
+        try:
+            ok5, why5 = b.ensure_agent("workbuddy")
+        finally:
+            b.check = orig_check0
+        check("C1 页面在线（check().ok）→ 直接返回并清掉冷却", ok5 and why5 == "在线" and "workbuddy" not in b._RELAUNCH_BLOCK, f"{ok5} {why5}")
         check("C2 在线时不再杀进程", calls["kill"] == 3 and calls["launch"] == 3, str(calls))
 
         # ---- 4. relaunch=False 不冷却不拉起 ----
