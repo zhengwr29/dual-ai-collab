@@ -18,20 +18,30 @@ v2 新增：
   interrupt 先中断当前生成，确认停下后立刻发一条新消息（= stop + send）
   newchat   给 WorkBuddy 点“新建任务”开一个全新空对话（任务专用会话，上下文不串）
   reply     读最后一条回复：WorkBuddy 返回结构化卡片（id/状态/标题/正文/时间）
+  model     get | set <名称> [--allow-paid] [--unsafe-busy] [--list] | auto [--dry-run] | list
+            更改 WorkBuddy 当前会话模型（原子切+回读，独立 rc=7，日志 logs/model_switch.log）
+
+v6.0 安全基线（P0）：
+  * send_text 必须带 expected_chat（会话标题关键词），空/纯空白 fail-closed 拒绝（ABORT_NO_CHAT_GUARD）；
+    点发送那次把「读顶栏 + 判 busy + 验 editor 文本 + 点发送按钮」合并进单次 Runtime.evaluate 的同步 JS；
+  * ensure_agent 默认 relaunch=False（不杀进程），仅 guard / status --repair 显式 relaunch=True；
+  * find_page 连续 3 次探测失败（间隔 0.5s、单次 1.5s 超时）才判离线。
 
 用法：
-  python bridge.py status
-  python bridge.py send workbuddy "文字"
-  python bridge.py ask workbuddy "文字" --timeout 180
+  python bridge.py --version
+  python bridge.py status [--repair]
+  python bridge.py send workbuddy "文字" --chat "会话关键词"
+  python bridge.py ask workbuddy "文字" --timeout 180 --chat "会话关键词"
   python bridge.py newchat workbuddy
   python bridge.py reply workbuddy
   python bridge.py stop workbuddy
-  python bridge.py interrupt workbuddy "文字" [--wait 15]
+  python bridge.py interrupt workbuddy "文字" [--wait 15] [--chat "会话关键词"]
   python bridge.py watch [--duration 120] [--out events.jsonl] [--json]
-  python bridge.py report workbuddy "进度 50%" --task T20261227-001 --pct 50
+  python bridge.py report workbuddy "进度 50%" --task T20261227-001 --pct 50 --stage write
   python bridge.py reports 20
   python bridge.py serve --port 18765
   python bridge.py guard [--watch] [--interval 15]
+  python bridge.py model get | set <名称> [--allow-paid] [--unsafe-busy] | auto [--dry-run] | list
   python bridge.py autostart install|uninstall|status
   python bridge.py ping
 """
@@ -85,10 +95,23 @@ def _resolve_exe(agent: str) -> str:
 KILL_PREFIX = {"workbuddy": ("workbuddy-app.exe", "workbuddy.exe", "workbuddy-cu.exe", "workbuddy-cua.exe")}
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:  # v6.0（P1-4）：单一版本源
+    from version import VERSION_LINE, WB_MIN, WB_TESTED, __version__  # noqa: F401
+except Exception:  # pragma: no cover - 极端情况下仍可运行
+    __version__ = "6.0.0"
+    WB_TESTED = "5.14.3"
+    WB_MIN = "5.14.2"
+    VERSION_LINE = f"dual-ai-collab v{__version__} (WorkBuddy {WB_TESTED} tested, >={WB_MIN})"
+
 REPORT_DIR = os.environ.get("DAB_REPORT_DIR") or os.path.join(_HERE, "报告箱")
 REPORT_FILE = os.path.join(REPORT_DIR, "report.jsonl")
 GUARD_LOG = os.path.join(_HERE, "guard.log")
+MODEL_LOG = os.path.join(_HERE, "logs", "model_switch.log")
 REPORT_PORT = 18765
+# v6.0（P1-8）：报告口 stage 枚举（补 done）
+REPORT_STAGES = ("read", "parse", "write", "verify", "done")
 
 
 # ----------------------------------------------------------------------------- 迷你 WebSocket（纯标准库）
@@ -222,13 +245,18 @@ class CDP:
 # ----------------------------------------------------------------------------- 目标发现与拉起
 def _targets(port: int) -> list[dict]:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1.5) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=TARGET_TIMEOUT) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except Exception:
         return []
 
 
-def find_page(agent: str) -> dict | None:
+FIND_RETRIES = 3          # v6.0（P0-2）：连续 3 次探测失败才判离线（防单次抖动误杀）
+FIND_INTERVAL = 0.5       # 探测间隔（秒）
+TARGET_TIMEOUT = 1.5      # 单次 /json/list 探测超时上限（秒）
+
+
+def _find_page_once(agent: str) -> dict | None:
     if not _agent_ok(agent):
         return None
     port = PORTS[agent]
@@ -237,6 +265,22 @@ def find_page(agent: str) -> dict | None:
         blob = (str(t.get("title", "")) + str(t.get("url", ""))).lower()
         if "workbuddy" in blob:
             return t
+    return None
+
+
+def find_page(agent: str, retries: int | None = None, interval: float | None = None) -> dict | None:
+    """v6.0（P0-2）：连续探测（默认 3 次、间隔 0.5s，单次超时 1.5s 上限）全部失败才判离线。
+    单次 /json/list 抖动（超时/瞬时 ECONNREFUSED）不再直接当作掉线，避免触发杀进程重启。"""
+    n = FIND_RETRIES if retries is None else max(1, int(retries))
+    gap = FIND_INTERVAL if interval is None else max(0.0, float(interval))
+    if not _agent_ok(agent):
+        return None
+    for i in range(n):
+        t = _find_page_once(agent)
+        if t:
+            return t
+        if i < n - 1:
+            time.sleep(gap)
     return None
 
 
@@ -268,7 +312,7 @@ def _kill(agent: str) -> int:
 
 
 def _launch_env(agent: str, base_env: dict | None = None) -> dict:
-    """构造拉起环境。WorkBuddy 5.14.2 起打包态会剥掉 --remote-debugging-port 参数，
+    """构造拉起环境。WorkBuddy 5.14.3 实测（5.14.2+ 兼容）打包态会剥掉 --remote-debugging-port 参数，
     实测必须同时设 NODE_ENV=development + WORKBUDDY_REMOTE_DEBUGGING_PORT=<端口> 才会监听 9223。"""
     env = dict(os.environ if base_env is None else base_env)
     if agent == "workbuddy":
@@ -316,19 +360,26 @@ def _relaunch_block_left(agent: str) -> float:
     return left if left > 0 else 0.0
 
 
-def ensure_agent(agent: str, relaunch: bool = True, timeout: float = 45.0) -> tuple[bool, str]:
-    """确保 agent 的 CDP 页面可用。在线→直接返回；不在线→带调试端口拉起。
+def ensure_agent(agent: str, relaunch: bool = False, timeout: float = 45.0) -> tuple[bool, str]:
+    """确保 agent 的 CDP 页面可用。在线→直接返回；不在线→默认**不拉起**（fail-fast）。
 
+    v6.0（P0-2）：默认 relaunch=False——读/发路径一律只报「端口未开」，绝不隐式杀进程重拉
+    （WorkBuddy 是单实例锁，杀旧重启会打断正在跑的任务）；仅 guard 与 status --repair 显式 relaunch=True。
     拉起失败后按指数退避冷却（连续失败 3 次转长暂停），冷却期内直接返回失败、不再杀进程重试。
     """
     if not _agent_ok(agent):
         return False, ONLY_WB_MSG
-    t = find_page(agent)
-    if t:
+    # v6.0（P1-1）：就绪判定统一改用 check().ok（ready=可见 editor 且无弹窗；home/loading/modal/login 均未就绪）
+    st = check(agent)
+    if st["ok"]:
         reset_relaunch_block(agent)
         return True, "在线"
-    if not relaunch:
-        return False, f"端口 {PORTS[agent]} 未开"
+    if st["stage"] == "port":
+        if not relaunch:
+            return False, f"端口 {PORTS[agent]} 未开（未带调试端口启动或未运行；默认不自动拉起，可运行 bridge.py status --repair / guard）"
+    else:
+        # 非端口态（home/loading/modal/login/page/unknown）：不杀进程、不重拉，直接带恢复指引返回
+        return False, _page_unready_msg(st)
     left = _relaunch_block_left(agent)
     if left > 0:
         fails = _RELAUNCH_BLOCK.get(agent, (0.0, 0))[1]
@@ -340,10 +391,14 @@ def ensure_agent(agent: str, relaunch: bool = True, timeout: float = 45.0) -> tu
     if launched:
         t0 = time.time()
         while time.time() - t0 < timeout:
-            t = find_page(agent)
-            if t:
+            st = check(agent)
+            if st["ok"]:
                 reset_relaunch_block(agent)
                 return True, "已重新拉起"
+            if st["stage"] not in ("port", "loading"):
+                # 进程已起来（端口开），但页面停在 home/login/modal 等：不算拉起失败，交给调用方按指引恢复
+                reset_relaunch_block(agent)
+                return False, f"已重新拉起 {agent}，但{_page_unready_msg(st)}"
             time.sleep(1.5)
     fails = _RELAUNCH_BLOCK.get(agent, (0.0, 0))[1] + 1
     if fails >= RELAUNCH_MAX_FAILS:
@@ -359,17 +414,136 @@ def ensure_agent(agent: str, relaunch: bool = True, timeout: float = 45.0) -> tu
     return False, f"拉起 {agent} 后 {int(timeout)} 秒内没等到调试端口 {PORTS[agent]}；{tip}"
 
 
-def open_cdp(agent: str) -> CDP:
-    ok, why = ensure_agent(agent)
+def open_cdp(agent: str, relaunch: bool = False) -> CDP:
+    """v6.0（P0-2）：默认 relaunch=False（透传 ensure_agent）；仅显式 relaunch=True 才允许杀进程重拉。"""
+    ok, why = ensure_agent(agent, relaunch=relaunch)
     if not ok:
         raise RuntimeError(why)
     t = find_page(agent)
+    if not t:
+        raise RuntimeError(f"端口 {PORTS[agent]} 的页面刚消失（find_page 未命中）")
     return CDP(t["webSocketDebuggerUrl"])
 
 
+def open_page(agent: str) -> CDP:
+    """v6.0（P1-1）：只建立到 WorkBuddy 页面的 CDP 连接（要求端口/页面存在，但不要求已就绪）。
+
+    供页面状态机探测 / wb_chat list（首页/加载/弹窗态也要能连上并如实上报 STATE）使用；
+    不杀进程、不拉起。发送/读取等需要 editor 的路径仍走 open_cdp（ensure_agent 的 check().ok 闸门）。"""
+    if not _agent_ok(agent):
+        raise RuntimeError(ONLY_WB_MSG)
+    t = find_page(agent)
+    if not t:
+        raise RuntimeError(f"端口 {PORTS[agent]} 未开（未带调试端口启动或未运行）")
+    return CDP(t["webSocketDebuggerUrl"])
+
+
+def detect_workbuddy_version() -> tuple[str, str]:
+    """v6.0（P1-4）：探测本机 WorkBuddy 可执行文件的版本。返回 (版本号, 来源/原因)；失败不抛异常（fail-soft）。"""
+    try:
+        exe = _resolve_exe("workbuddy")
+    except Exception as e:  # noqa: BLE001
+        return "", f"定位 exe 失败：{type(e).__name__}: {e}"
+    if not exe or not os.path.exists(exe):
+        return "", "未找到 WorkBuddy 可执行文件"
+    if os.name == "nt":
+        try:
+            ps = ("(Get-Item -LiteralPath '" + exe.replace("'", "''") + "').VersionInfo.ProductVersion")
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=8, **_hidden_kwargs())
+            out = (r.stdout or "").strip()
+            m = re.search(r"(\d+\.\d+\.\d+)", out)
+            if r.returncode == 0 and m:
+                return m.group(1), f"文件版本（{exe}）"
+            return "", f"无法读取文件版本（rc={r.returncode}，输出={out[:60]!r}）"
+        except Exception as e:  # noqa: BLE001
+            return "", f"探测异常：{type(e).__name__}: {e}"
+    return "", "仅支持在 Windows 上探测 WorkBuddy 文件版本"
+
+
+def _ver_tuple(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", str(v))[:3]) or (0,)
+    except Exception:  # noqa: BLE001
+        return (0,)
+
+
 # ----------------------------------------------------------------------------- 通道体检
+# v6.0（P1-1）页面状态机：一次 evaluate 读齐 编辑器 / 新建任务按钮 / 弹层 / 登录文案，
+# 选择器来自 5.14.3 真机只读采样：新建任务按钮=.conversation-list-tab-button（侧栏常驻，须与 editor 同时判断）、
+# 弹层=[role=dialog]/[aria-modal=true]/可见 modal|dialog 类元素、editor=[contenteditable="true"] 且可见。
+# 判定顺序：editor 存在且无弹层 → ready；有可见弹层 → modal；登录/扫码文案 → login；
+# 无 editor 且可见「新建任务」按钮 → home；其余（无 editor 且无首页特征）→ loading。
+CHECK_JS = r"""
+(() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  };
+  const eds = [...document.querySelectorAll('[contenteditable="true"]')].filter(vis);
+  const btns = [...document.querySelectorAll('button, [role="button"]')].filter(vis);
+  const hasNewTask = btns.some(b => (((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))).indexOf('新建任务') >= 0);
+  const dlgs = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="dialog" i]')]
+    .filter(vis)
+    .filter(e => e.getAttribute('role') === 'dialog' || e.getAttribute('aria-modal') === 'true'
+                 || /modal|dialog/i.test(String(e.className || '')));
+  const txt = document.body ? (document.body.innerText || '') : '';
+  return JSON.stringify({
+    title: document.title || '',
+    ed: eds.length,
+    newTask: hasNewTask,
+    modal: dlgs.length,
+    modalCls: dlgs.length ? String(dlgs[0].className || '').slice(0, 80) : '',
+    txt: txt.slice(0, 400)
+  });
+})()
+"""
+
+
+def _classify_page(d: dict) -> dict:
+    """把 CHECK_JS 的采样结果归类为 {ok, stage, detail}；stage ∈ ready/home/loading/modal/login/page/unknown。"""
+    if not isinstance(d, dict):
+        d = {}
+    title = str(d.get("title") or "")
+    try:
+        ed = int(d.get("ed") or 0)
+    except Exception:  # noqa: BLE001
+        ed = 0
+    try:
+        modal = int(d.get("modal") or 0)
+    except Exception:  # noqa: BLE001
+        modal = 0
+    new_task = bool(d.get("newTask"))
+    txt = str(d.get("txt") or "")
+    if modal:
+        cls = str(d.get("modalCls") or "dialog")
+        return {"ok": False, "stage": "modal",
+                "detail": f"页面有弹窗/遮罩遮挡（{cls}），关闭前不会发送/读取"}
+    if ed:
+        return {"ok": True, "stage": "ready", "detail": f"页面就绪（{title}），输入框 contenteditable 可用"}
+    if "登录" in txt or "扫码" in txt:
+        return {"ok": False, "stage": "login", "detail": "停在登录页，需要你在窗口里登录一次"}
+    if new_task:
+        return {"ok": False, "stage": "home", "detail": "停在首页（无会话输入框，可见「新建任务」按钮）"}
+    return {"ok": False, "stage": "loading", "detail": "页面已连上，但输入框尚未出现（可能还在加载/切换会话）"}
+
+
+def page_state(c: CDP) -> dict:
+    """在已打开的 CDP 连接上读取并归类页面状态（供 check / wb_chat list 共用同一套状态机）。"""
+    raw = c.ev(CHECK_JS) or "{}"
+    try:
+        d = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        d = {}
+    return _classify_page(d)
+
+
 def check(agent: str) -> dict:
-    """返回 {ok, stage, detail}；stage: port/page/ready/login"""
+    """返回 {ok, stage, detail}；stage: port/page/ready/home/loading/modal/login/unknown"""
     if not _agent_ok(agent):
         return {"ok": False, "stage": "unknown", "detail": ONLY_WB_MSG}
     t = find_page(agent)
@@ -377,15 +551,13 @@ def check(agent: str) -> dict:
         return {"ok": False, "stage": "port", "detail": f"端口 {PORTS[agent]} 未开（未带调试端口启动或未运行）"}
     try:
         c = CDP(t["webSocketDebuggerUrl"], timeout=8)
-        title = c.ev("document.title") or ""
-        ed = c.ev("document.querySelectorAll('[contenteditable=\"true\"]').length") or 0
-        txt = c.ev("document.body.innerText.slice(0,200)") or ""
-        c.close()
-        if ed:
-            return {"ok": True, "stage": "ready", "detail": f"页面就绪（{title}），输入框 contenteditable 可用"}
-        if "登录" in txt or "扫码" in txt:
-            return {"ok": False, "stage": "login", "detail": "停在登录页，需要你在窗口里登录一次"}
-        return {"ok": False, "stage": "page", "detail": "页面已连上，但没找到输入框（可能还在加载）"}
+        try:
+            return page_state(c)
+        finally:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "stage": "page", "detail": f"{type(e).__name__}: {e}"}
 
@@ -393,7 +565,62 @@ def check(agent: str) -> dict:
 # ----------------------------------------------------------------------------- 发送与读取
 WB_FOCUS = "(() => {const e=document.querySelector('[contenteditable=\"true\"]'); if(!e) return 'NO_EDITOR'; e.focus(); return document.activeElement===e ? 'FOCUSED' : 'FOCUS_FAIL';})()"
 WB_READ = "(() => {const e=document.querySelector('[contenteditable=\"true\"]'); return e ? e.innerText : '';})()"
-WB_SEND = "(() => {const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'').trim()==='发送'); if(!b) return 'NO_BTN'; if(b.disabled) return 'DISABLED'; b.click(); return 'CLICKED';})()"
+TOP_JS = "(() => {const e=document.querySelector('.workbuddy-topbar-title'); return e ? (e.innerText||'').trim() : '';})()"
+WB_SEND = "(() => {const b=[...document.querySelectorAll('button')].find(x=>((x.getAttribute('aria-label')||'').trim()==='发送'||(x.innerText||'').trim()==='发送')&&x.getBoundingClientRect().width>0); if(!b) return 'NO_BTN'; if(b.disabled) return 'DISABLED'; b.click(); return 'CLICKED';})()"
+
+# v6.0（P0-1）会话归属原子闸：
+#   预检 + 点发送两次 Runtime.evaluate 共用同一段「读顶栏 + 判 busy + 验 editor + 找发送按钮」同步 JS；
+#   点发送那次把「读顶栏 + 判 busy + 验 editor 文本 + 点发送按钮」合并进**单次** evaluate，中间不给切窗留窗口。
+_WB_GATE_SNIPPET = r"""
+  const topEl = document.querySelector('.workbuddy-topbar-title');
+  const top = topEl ? (topEl.innerText || '').trim() : '';
+  let busy = false;
+  for (const b of document.querySelectorAll('button')) {
+    const t = (((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))).replace(/\s+/g, ' ').trim();
+    if (/^(停止|停止生成|停止回答|停止输出|停止响应|正在生成)$/.test(t) || /停止生成|停止回答|正在生成/.test(t)) { busy = true; break; }
+  }
+  const ed = document.querySelector('[contenteditable="true"]');
+  const btn = [...document.querySelectorAll('button')].find(x => {
+    const lab = (x.getAttribute('aria-label') || '').trim();
+    const tx = (x.innerText || '').trim();
+    return (lab === '发送' || tx === '发送') && x.getBoundingClientRect().width > 0;
+  });
+  const out = {top: top, busy: busy, editor: !!ed, hasBtn: !!btn, disabled: !!(btn && btn.disabled), v: 'OK'};
+"""
+
+WB_SEND_PRE_JS = r"""
+(() => {
+__GATE__
+  const kw = __KW__;
+  if (!kw || top.indexOf(kw) < 0) out.v = 'ABORT_WRONG_CHAT';
+  else if (busy) out.v = 'ABORT_BUSY';
+  else if (!ed) out.v = 'ABORT_NO_EDITOR';
+  else if (!btn) out.v = 'ABORT_NO_BTN';
+  // v6.0.1 修复：空输入框时发送按钮本就 disabled（正常态），预检不得据此拒绝；写入后由原子闸再验 btn.disabled
+  return JSON.stringify(out);
+})()
+""".replace("__GATE__", _WB_GATE_SNIPPET)
+
+WB_SEND_ATOMIC_JS = r"""
+(() => {
+__GATE__
+  const kw = __KW__;
+  const need = __NEED__;
+  if (!kw || top.indexOf(kw) < 0) { out.v = 'ABORT_WRONG_CHAT'; return JSON.stringify(out); }
+  if (busy) { out.v = 'ABORT_BUSY'; return JSON.stringify(out); }
+  if (!ed) { out.v = 'ABORT_NO_EDITOR'; return JSON.stringify(out); }
+  const cur = ed.innerText || '';
+  if (!need || cur.indexOf(need) < 0) { out.v = 'ABORT_TEXT_MISSING'; return JSON.stringify(out); }
+  if (!btn) { out.v = 'ABORT_NO_BTN'; return JSON.stringify(out); }
+  if (btn.disabled) { out.v = 'ABORT_BTN_DISABLED'; return JSON.stringify(out); }
+  btn.click();
+  out.v = 'CLICKED';
+  return JSON.stringify(out);
+})()
+""".replace("__GATE__", _WB_GATE_SNIPPET)
+
+ABORT_NO_CHAT_MSG = ("ABORT_NO_CHAT_GUARD: expected_chat 为空（fail-closed 拒绝盲发）；"
+                     "请传入会话标题关键词 expected_chat（CLI: --chat），仅显式 --allow-any-chat 才放行")
 
 # 页面状态：尾巴文本 + 是否在生成（按“停止/停止生成”按钮判 busy）
 PAGE_STATE = r"""
@@ -425,33 +652,108 @@ def _wb_empty(txt: str) -> bool:
     return s == "" or s.startswith("今天帮你做些什么")
 
 
-def send_text(agent: str, text: str) -> tuple[bool, str]:
-    """后台把 text 写进 WorkBuddy 输入框并点发送。返回 (ok, detail)。"""
+def _gate_json(raw) -> dict:
+    try:
+        d = json.loads(raw or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _gate_reason(v: str, res: dict, kw: str) -> str:
+    top = str(res.get("top") or "")
+    if v == "ABORT_WRONG_CHAT":
+        return f"ABORT_WRONG_CHAT: 当前顶栏 {top!r} 不含 {kw!r}（未写入、未点击；可先 wb_chat.py list / switch）"
+    if v == "ABORT_BUSY":
+        return "ABORT_BUSY: WorkBuddy 正在生成（未写入、未点击）"
+    if v == "ABORT_NO_EDITOR":
+        return "ABORT_NO_EDITOR: 未找到可用输入框（未写入、未点击）"
+    if v == "ABORT_NO_BTN":
+        return "ABORT_NO_BTN: 未找到可见的发送按钮（未写入、未点击）"
+    if v == "ABORT_BTN_DISABLED":
+        return "ABORT_BTN_DISABLED: 发送按钮处于禁用状态（未写入、未点击）"
+    if v == "ABORT_TEXT_MISSING":
+        return "ABORT_TEXT_MISSING: 文字没写进去（原子闸校验 editor 文本失败）"
+    return f"ABORT_UNKNOWN: {v or '空返回'}（top={top!r}）"
+
+
+def _send_text_on(c, text: str, kw: str = "", allow_any_chat: bool = False) -> tuple[bool, str]:
+    """v6.0（P0-1）：在**已打开的同一 CDP 连接**上完成会话归属原子闸发送。
+    调用方必须已做过 expected_chat 空值拒绝（或用 allow_any_chat 显式放行）。"""
+    if not kw and allow_any_chat:
+        print("[send_text] WARNING: 未提供 expected_chat（--allow-any-chat 放行）：跳过会话归属校验，只查 busy/editor/按钮", flush=True)
+    # 1) 写入前一次早退校验（同一连接）
+    pre = _gate_json(c.ev(WB_SEND_PRE_JS.replace("__KW__", json.dumps(kw, ensure_ascii=False))))
+    v = str(pre.get("v") or "ABORT_UNKNOWN")
+    if v != "OK":
+        return False, _gate_reason(v, pre, kw)
+    # 2) 聚焦 → 全选（若有草稿则替换）→ insertText 写入
+    f = c.ev(WB_FOCUS)
+    if f != "FOCUSED":
+        return False, f"聚焦输入框失败：{f}"
+    c.call("Input.dispatchKeyEvent", type="keyDown", modifiers=2, key="a", code="KeyA",
+           windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
+    c.call("Input.dispatchKeyEvent", type="keyUp", modifiers=2, key="a", code="KeyA",
+           windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
+    c.call("Input.insertText", text=text)
+    time.sleep(0.6)
+    # 3) 原子闸：单次 Runtime.evaluate 内「读顶栏 + 判 busy + 验 editor 文本 + 找发送按钮 + 点击」
+    js = (WB_SEND_ATOMIC_JS
+          .replace("__KW__", json.dumps(kw, ensure_ascii=False))
+          .replace("__NEED__", json.dumps(text[:20], ensure_ascii=False)))
+    res = _gate_json(c.ev(js))
+    rv = str(res.get("v") or "ABORT_UNKNOWN")
+    if rv != "CLICKED":
+        if rv == "ABORT_WRONG_CHAT":
+            return False, (f"ABORT_WRONG_CHAT: 点击前复验发现顶栏已变为 {res.get('top')!r}（不含 {kw!r}）；"
+                           "未点击、不重发")
+        if rv == "ABORT_TEXT_MISSING":
+            left = ""
+            try:
+                left = c.ev(WB_READ) or ""
+            except Exception:  # noqa: BLE001
+                pass
+            return False, f"ABORT_TEXT_MISSING: 文字没写进去（当前输入框：{left[:40]!r}）"
+        return False, _gate_reason(rv, res, kw) + "（文字可能已填入，勿重复发送）"
+    # 4) 发送后回读：仅告警（不重发、不据此判失败）
+    time.sleep(1.0)
+    post = _gate_json(c.ev(WB_SEND_PRE_JS.replace("__KW__", json.dumps(kw, ensure_ascii=False))))
+    try:
+        left = c.ev(WB_READ) or ""
+    except Exception:  # noqa: BLE001
+        left = ""
+    top_after = str(post.get("top") or "")
+    warns = []
+    if not _wb_empty(left):
+        warns.append(f"点了发送但输入框仍有残留：{left[:60]!r}（请检查是否已发出，勿重复发送）")
+    if kw and kw not in top_after:
+        warns.append(f"发送后顶栏变为 {top_after!r}（会话可能在发送后被切走；消息应已进入发送时的会话，勿重发）")
+    if warns:
+        return True, "WorkBuddy 已发送（输入框已清空）；WARN: " + "；".join(warns)
+    return True, "WorkBuddy 已发送（输入框已清空）"
+
+
+def send_text(agent: str, text: str, expected_chat: str | None = None,
+              allow_any_chat: bool = False) -> tuple[bool, str]:
+    """后台把 text 写进 WorkBuddy 输入框并点发送。返回 (ok, detail)。
+
+    v6.0（P0-1 会话归属原子闸）：
+      * expected_chat 为空/纯空白 → 直接拒绝（fail-closed，返回 ABORT_NO_CHAT_GUARD），
+        仅显式 allow_any_chat=True 才放行并打 WARNING；
+      * 同一 CDP 连接内：写入前早退校验 → 点发送那次把「读顶栏+判 busy+验 editor+点发送按钮」
+        合并进单次 Runtime.evaluate 的同步 JS → 发送后回读仅告警。
+    """
     if not _agent_ok(agent):
         return False, ONLY_WB_MSG
-    c = open_cdp(agent)
+    kw = str(expected_chat or "").strip()
+    if not kw and not allow_any_chat:
+        return False, ABORT_NO_CHAT_MSG
     try:
-        f = c.ev(WB_FOCUS)
-        if f != "FOCUSED":
-            return False, f"聚焦输入框失败：{f}"
-        # 先全选（若有草稿则替换），再 insertText 写入
-        c.call("Input.dispatchKeyEvent", type="keyDown", modifiers=2, key="a", code="KeyA",
-               windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
-        c.call("Input.dispatchKeyEvent", type="keyUp", modifiers=2, key="a", code="KeyA",
-               windowsVirtualKeyCode=65, nativeVirtualKeyCode=65)
-        c.call("Input.insertText", text=text)
-        time.sleep(0.6)
-        cur = c.ev(WB_READ) or ""
-        if text[:20] not in cur:
-            return False, f"文字没写进去（当前输入框：{cur[:40]!r}）"
-        r = c.ev(WB_SEND)
-        if r != "CLICKED":
-            return False, f"点发送失败：{r}（文字已填入，可手动点发送）"
-        time.sleep(1.0)
-        left = c.ev(WB_READ) or ""
-        if not _wb_empty(left):
-            return False, f"点了发送但输入框仍有残留：{left[:60]!r}（请检查是否已发出）"
-        return True, "WorkBuddy 已发送（输入框已清空）"
+        c = open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        return False, f"通道暂不可达：{type(e).__name__}: {e}"
+    try:
+        return _send_text_on(c, text, kw, allow_any_chat)
     finally:
         c.close()
 
@@ -514,7 +816,8 @@ WB_OBSERVE = r"""
       time: timeEl ? (timeEl.innerText || '').trim() : ''
     };
   }
-  return JSON.stringify({len: txt.length, busy: busy, tail: txt.slice(-1000), frames: frames.length, last: last});
+  return JSON.stringify({len: txt.length, busy: busy, tail: txt.slice(-1000), frames: frames.length, last: last,
+                         editor: !!document.querySelector('[contenteditable="true"]')});
 })()
 """
 
@@ -638,22 +941,23 @@ def stop_agent(agent: str, wait: float = 15.0) -> tuple[bool, str]:
         c.close()
 
 
-def interrupt_and_send(agent: str, text: str, wait: float = 15.0) -> tuple[bool, str]:
+def interrupt_and_send(agent: str, text: str, wait: float = 15.0,
+                       expected_chat: str | None = None, allow_any_chat: bool = False) -> tuple[bool, str]:
     """先中断当前生成（若在生成），确认停下后再发新消息。返回 (ok, detail)。"""
     ok, detail = stop_agent(agent, wait=wait)
     if not ok:
         return False, f"中断失败，未发送新消息：{detail}"
     time.sleep(0.5)
-    ok2, d2 = send_text(agent, text)
+    ok2, d2 = send_text(agent, text, expected_chat=expected_chat, allow_any_chat=allow_any_chat)
     prefix = "" if "不在生成" in detail else f"{detail}；"
     return ok2, prefix + d2
 
 
-def ping(agent: str, timeout: float = 120.0) -> tuple[bool, str]:
-    """给 agent 发一条“只回复收到”，轮询页面直到看到回复。"""
+def ping(agent: str, timeout: float = 120.0, expected_chat: str = "") -> tuple[bool, str]:
+    """给 agent 发一条“只回复收到”，轮询页面直到看到回复。自检消息本身不针对业务会话（显式 allow_any_chat，打 WARNING）。"""
     mark = f"收到{int(time.time()) % 10000}"
     msg = f"【后台通道自检】请只回复“{mark}”这几个字，不要做任何其他操作。"
-    ok, detail = send_text(agent, msg)
+    ok, detail = send_text(agent, msg, expected_chat=expected_chat, allow_any_chat=True)
     if not ok:
         return False, detail
     t0 = time.time()
@@ -812,21 +1116,40 @@ def wait_reply(agent: str, base_state: dict | None = None, timeout: float = 240.
     """发送之后用：等这一轮回复结束，返回 (ok, 最后状态)。
     WorkBuddy：等到“出现一张新的（id 不同于发送前最后一张）回复卡片且状态为完成/取消/失败”。"""
     if not _agent_ok(agent):
-        return False, {"busy": False, "tail": ONLY_WB_MSG, "last": None, "frames": 0}
-    c = open_cdp(agent)
+        return False, {"busy": False, "tail": ONLY_WB_MSG, "last": None, "frames": 0, "rc": 2}
+    # v6.0（P1-1）：首轮页面非 ready（首页/加载/弹窗/登录/端口未开）立即失败并给恢复指引（rc=2）
+    st_chk = check(agent)
+    if not st_chk["ok"]:
+        return False, {"busy": False, "tail": _page_unready_msg(st_chk), "last": None, "frames": 0,
+                       "rc": 2, "stage": st_chk.get("stage")}
+    try:
+        c = open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        return False, {"busy": False, "tail": f"通道暂不可达：{type(e).__name__}: {e}", "last": None,
+                       "frames": 0, "rc": 2}
     try:
         rd = lambda: read_state_wb(c)
         prev = base_state if isinstance(base_state, dict) else None
         if prev is None or "frames" not in prev:
             prev = rd()
+            if prev.get("editor") is False:
+                return False, dict(prev, rc=2, stage="no_editor",
+                                   tail="首轮观测无输入框（editor 不存在，可能停在首页/弹窗/加载中）："
+                                        "请运行 `python bridge.py newchat workbuddy` 新建任务会话后再试")
         base_id = _wb_last_id(prev)
         prev_sig = _obs_sig(agent, prev)
         last_change = time.time()
         t0 = time.time()
         pending = False
+        first_obs = True
         while time.time() - t0 < timeout:
             c.ev_async(_wait_change_js(1200), timeout_s=20)
             st = rd()
+            if first_obs and st.get("editor") is False:
+                return False, dict(st, rc=2, stage="no_editor",
+                                   tail="首轮观测无输入框（editor 不存在，可能停在首页/弹窗/加载中）："
+                                        "请运行 `python bridge.py newchat workbuddy` 新建任务会话后再试")
+            first_obs = False
             now = time.time()
             sig = _obs_sig(agent, st)
             if sig != prev_sig:
@@ -847,17 +1170,24 @@ def wait_reply(agent: str, base_state: dict | None = None, timeout: float = 240.
         c.close()
 
 
-def ask(agent: str, text: str, timeout: float = 240.0) -> tuple[bool, str, str]:
+def ask(agent: str, text: str, timeout: float = 240.0,
+        expected_chat: str | None = None, allow_any_chat: bool = False) -> tuple[bool, str, str]:
     """发一条并等它回完。返回 (ok, detail, 回复正文)。WorkBuddy 返回的是解析出来的本轮回复正文。"""
+    # v6.0（P1-1）：首轮无 editor（首页/加载/弹窗/登录）立即失败并给恢复指引（CLI 返回 rc=2）
+    st0 = check(agent)
+    if not st0["ok"]:
+        return False, _page_unready_msg(st0), ""
     try:
         base = get_state(agent)
     except Exception as e:  # noqa: BLE001
         return False, f"发送前读状态失败：{type(e).__name__}: {e}", ""
-    ok, detail = send_text(agent, text)
+    ok, detail = send_text(agent, text, expected_chat=expected_chat, allow_any_chat=allow_any_chat)
     if not ok:
         return False, detail, ""
     ok2, st = wait_reply(agent, base_state=base, timeout=timeout)
     if not ok2:
+        if st.get("rc") == 2:
+            return False, str(st.get("tail") or "页面未就绪（无输入框）"), ""
         return False, f"{agent} 已发送，但 {int(timeout)} 秒内没等到回复完成", st.get("tail", "")
     last = st.get("last") or {}
     title = last.get("title") or last.get("status") or ""
@@ -969,21 +1299,55 @@ def _needs_newline_prefix(path: str, enc: str) -> bool:
         return False
 
 
+def _norm_report_pct(pct):
+    """v6.0（P1-8 / S15）：pct 强制 int 并夹取到 0–100；None/空串 → None；非数字抛 ValueError。"""
+    if pct is None:
+        return None
+    if isinstance(pct, bool):
+        raise ValueError(f"pct 必须是 0-100 的整数，收到布尔值 {pct!r}")
+    if isinstance(pct, str):
+        s = pct.strip()
+        if s == "":
+            return None
+        try:
+            pct = int(s)
+        except ValueError:
+            raise ValueError(f"pct 必须是 0-100 的整数（非数字）：{pct!r}")
+    elif isinstance(pct, float):
+        if pct != int(pct):
+            raise ValueError(f"pct 必须是 0-100 的整数（收到小数）：{pct!r}")
+        pct = int(pct)
+    elif not isinstance(pct, int):
+        raise ValueError(f"pct 必须是 0-100 的整数，收到 {type(pct).__name__}: {pct!r}")
+    if pct < 0 or pct > 100:
+        clamped = max(0, min(100, pct))
+        print(f"[report] WARNING: pct={pct} 超出 0-100，已夹取为 {clamped}", flush=True)
+        pct = clamped
+    return pct
+
+
+def _norm_report_stage(stage) -> str:
+    """v6.0（P1-8 / S15）：stage 枚举校验（read/parse/write/verify/done），空 → 不写；非法抛 ValueError。"""
+    st = str(stage or "").strip().lower()
+    if not st:
+        return ""
+    if st not in REPORT_STAGES:
+        raise ValueError(f"stage 必须是 {'/'.join(REPORT_STAGES)} 之一，收到 {stage!r}")
+    return st
+
+
 def append_report(text: str = "", agent: str = "", task: str = "", pct=None, ws: str = "",
                   stage: str = "", **extra) -> dict:
     """往报告箱追加一条报告（JSON 行）。ws 非空时写工作区专用报告箱，并记下 ws 字段。
     v4.7（Gate3）：可选 stage（阶段，如 read/parse/write/verify），写进记录。
-    v4.8（P1-2）：按已有文件 BOM 选择追加编码（UTF-16 箱继续按 UTF-16 写，不再写坏）。"""
+    v4.8（P1-2）：按已有文件 BOM 选择追加编码（UTF-16 箱继续按 UTF-16 写，不再写坏）。
+    v6.0（P1-8 / S15）：pct 强制 int 夹取 0–100（非数字抛 ValueError）；stage 枚举校验并补 done（非法抛 ValueError）。"""
+    pct_v = _norm_report_pct(pct)
+    st = _norm_report_stage(stage)
     path = report_file_for(ws)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    if isinstance(pct, str) and pct.strip().lstrip("-").isdigit():
-        try:
-            pct = int(pct.strip())   # 命令行 --pct 50 传进来是字符串 → 统一成整数
-        except Exception:
-            pass
     rec = {"ts": _now_str(), "agent": (agent or "").strip().lower(), "task": task or "",
-           "pct": pct, "text": text or ""}
-    st = str(stage or "").strip()
+           "pct": pct_v, "text": text or ""}
     if st:
         rec["stage"] = st
     rec.update(extra)
@@ -1276,14 +1640,18 @@ class _ReportHandler(http.server.BaseHTTPRequestHandler):
         if ws_post and not _ws_served(ws_post):
             # v4.8（P1-1）：带 ws 的写入只允许落到已接管的报告箱（防任意路径建目录写文件）
             return self._send_json(403, {"ok": False, "error": "ws not served", "ws": ws_post, "hint": _WS_SERVED_HINT})
-        rec = append_report(
-            text=str(data.get("text") or data.get("msg") or ""),
-            agent=str(data.get("agent") or ""),
-            task=str(data.get("task") or ""),
-            pct=data.get("pct"),
-            ws=ws_post,
-            stage=str(data.get("stage") or ""),
-        )
+        try:
+            rec = append_report(
+                text=str(data.get("text") or data.get("msg") or ""),
+                agent=str(data.get("agent") or ""),
+                task=str(data.get("task") or ""),
+                pct=data.get("pct"),
+                ws=ws_post,
+                stage=str(data.get("stage") or ""),
+            )
+        except ValueError as e:
+            # v6.0（P1-8）：pct/stage 参数非法 → 400，不写坏报告箱
+            return self._send_json(400, {"ok": False, "error": f"bad report param: {e}"})
         ev = dict(rec)
         ev["kind"] = "report"
         ev["ts"] = time.time()
@@ -1325,17 +1693,45 @@ def _say(msg: str, log_path: str | None = None) -> None:
             pass
 
 
+# 非 port 态（首页/加载/弹窗/登录/空白页）的恢复指引；guard 对这些态只告警一次，绝不杀进程重拉
+RECOVERY_HINT = {
+    "home": "WorkBuddy 停在首页（无会话输入框）：请运行 `python bridge.py newchat workbuddy` 新建任务会话，或在窗口点「新建任务」",
+    "loading": "WorkBuddy 页面加载/切换会话中（无输入框）：稍候几秒重试；仍不行请运行 `python bridge.py newchat workbuddy`（或 status --repair 检查通道）",
+    "modal": "页面有弹窗/遮罩遮挡：请先在 WorkBuddy 窗口关闭弹窗后重试（弹窗未关前不会发送）",
+    "page": "页面未就绪：可运行 `python bridge.py newchat workbuddy`（或先 status --repair 检查通道），检查是否停在空白页/加载中",
+    "login": "请在 WorkBuddy 窗口完成扫码/登录，登录后自动恢复",
+    "unknown": "仅支持 workbuddy；请检查脚本版本",
+}
+_GUARD_WARNED: dict[str, str] = {}
+
+
+def _page_unready_msg(st: dict) -> str:
+    """非 ready 状态的统一可读提示（含当时 stage 与恢复命令）。"""
+    stg = str((st or {}).get("stage") or "unknown")
+    hint = RECOVERY_HINT.get(stg, "请检查 WorkBuddy 窗口；必要时运行 `python bridge.py newchat workbuddy`")
+    return f"页面未就绪（stage={stg}）：{(st or {}).get('detail', '')}；恢复：{hint}"
+
+
 def guard_once() -> dict:
-    """巡检一次：WorkBuddy 通道不在线就拉起。返回 {agent: (状态, 说明)}"""
+    """巡检一次：仅当 stage=port（端口未开）才显式 relaunch=True 带端口拉起；
+    其它（page/login 等页面态）只告警一次并给恢复命令，绝不杀进程重拉（v6.0 P0-2 / P1-1）。
+    返回 {agent: (状态, 说明)}；状态：ok / restarted / fail / warn。"""
     res = {}
     for ag in AGENTS:
         st = check(ag)
         if st["ok"]:
             reset_relaunch_block(ag)
+            _GUARD_WARNED.pop(ag, None)
             res[ag] = ("ok", st["detail"])
-        else:
-            ok, why = ensure_agent(ag)
+        elif st["stage"] == "port":
+            ok, why = ensure_agent(ag, relaunch=True)
             res[ag] = ("restarted", why) if ok else ("fail", why)
+        else:
+            hint = RECOVERY_HINT.get(st["stage"], f"python bridge.py newchat {ag}")
+            if _GUARD_WARNED.get(ag) != st["stage"]:
+                _GUARD_WARNED[ag] = st["stage"]
+                print(f"[guard] {ag}: stage={st['stage']} 不可用（{st['detail']}）→ 不杀进程、不自动重拉；恢复：{hint}", flush=True)
+            res[ag] = ("warn", f"stage={st['stage']}: {st['detail']}（不杀进程重拉；恢复：{hint}）")
     return res
 
 
@@ -1347,7 +1743,7 @@ def guard_watch(interval: float = 20.0, log_path: str | None = GUARD_LOG) -> Non
         sig = tuple((k, v[0]) for k, v in res.items())
         if sig != last:
             for ag, (state, why) in res.items():
-                name = {"ok": "在线", "restarted": "已拉起", "fail": "拉起失败"}.get(state, state)
+                name = {"ok": "在线", "restarted": "已拉起", "fail": "拉起失败", "warn": "页面态告警（未重拉）"}.get(state, state)
                 _say(f"[guard] {ag}: {name} — {why}", log_path)
             last = sig
         time.sleep(max(3.0, float(interval)))
@@ -1400,6 +1796,567 @@ def cmd_autostart(sub: str) -> int:
     return 0
 
 
+# ============================================================================ v6.0（P1-9）：WorkBuddy 模型选择
+# 规则来源：升级方案 P1-9 + 会签 R00–R17（免费/低倍率优先，同档 DeepSeek 优先、其次 GLM）。
+# 设计要点：
+#   * 不承诺持久化、不缓存：每次 get/list/set/auto 都实时读 DOM；
+#   * 锚点只用类名 .cr-model-selector__trigger（不硬编码英文 aria-label）；选项只认 role="option" 的
+#     .cr-model-selector__item 集合，名称取 .cr-model-selector__item-name；.cr-menu-item（配置自定义模型）不参与匹配；
+#   * 幂等：已是目标模型直接 rc=0，不开下拉不点击；归一化匹配（trim/折叠空白/大小写不敏感）：精确优先→唯一子串→多命中拒绝列候选；
+#   * 滚动后重算坐标 + 等 1–2 帧 + elementFromPoint 命中才点（否则 rc=2）；点后每 100ms 轮询约 1.5s 回读（不一致 rc=1 语义但按方案归入 rc=7，不二次点击）；
+#   * 任何失败/异常在 finally 里 Esc 关弹层并回读确认 popover 消失；
+#   * 计费保护：打印徽标/倍率，默认拒绝非免费档（--allow-paid 才放行）；auto 免费档为空时允许低倍率计费档并 WARNING；
+#   * 独立失败码 rc=7（未找到/不支持/回读不一致/计费拒绝/多命中），非 ready 或 busy 拒绝 rc=3（约 300ms 连读两次判空闲；--unsafe-busy 仅人工）；
+#   * 每次尝试写 logs/model_switch.log（时间、from、to、回读值、耗时、结果）。
+MODEL_TRIGGER_SEL = ".cr-model-selector__trigger"
+MODEL_POPOVER_SEL = ".cr-model-selector__popover"
+MODEL_OPTION_SEL = '.cr-model-selector__item[role="option"]'
+MODEL_NAME_SEL = ".cr-model-selector__item-name"
+MODEL_MENU_ITEM_SEL = ".cr-menu-item"
+MODEL_IDLE_WAIT = 0.3
+MODEL_READBACK_TIMEOUT = 1.5
+MODEL_READBACK_STEP = 0.1
+MODEL_POLL_STEP = 0.05
+MODEL_POLL_MAX = 24
+
+
+class ModelError(Exception):
+    """模型切换失败：带独立返回码 rc（7=未找到/不支持/回读不一致/计费拒绝；2=命中检查拒点；3=非 ready/busy）。"""
+
+    def __init__(self, rc: int, msg: str):
+        super().__init__(msg)
+        self.rc = int(rc)
+
+
+# 以下 JS 里的 /*M:xxx*/ 注释是给离线 fake CDP 的识别标记（真实浏览器忽略注释）。
+M_JS_STATE = r"""
+(() => { /*M:STATE*/
+  const trig = document.querySelector('.cr-model-selector__trigger');
+  if (!trig) return JSON.stringify({ok: false, err: 'NO_TRIGGER'});
+  const r = trig.getBoundingClientRect();
+  const pop = document.querySelector('.cr-model-selector__popover');
+  let popOpen = false;
+  if (pop) { const pr = pop.getBoundingClientRect(); popOpen = pr.width > 0 && pr.height > 0; }
+  const items = [...document.querySelectorAll('.cr-model-selector__item[role="option"]')].map((el, i) => {
+    const ne = el.querySelector('.cr-model-selector__item-name');
+    const name = ne ? (ne.innerText || '').trim() : '';
+    const whole = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    let badge = whole;
+    if (name && whole.indexOf(name) >= 0) badge = whole.replace(name, ' ').replace(/\s+/g, ' ').trim();
+    const cls = String(el.className || '');
+    const selected = /--selected/.test(cls) || el.getAttribute('aria-selected') === 'true';
+    return {i: i, name: name, badge: badge, selected: selected};
+  });
+  const custom = [...document.querySelectorAll('.cr-menu-item')]
+    .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const triggerText = (trig.innerText || '').replace(/\s+/g, ' ').trim();
+  return JSON.stringify({ok: true, triggerText: triggerText, popover: popOpen,
+                         trigger: {x: r.x, y: r.y, w: r.width, h: r.height},
+                         items: items, custom: custom});
+})()
+"""
+
+M_JS_TRIGGER_JS_CLICK = r"""
+(() => { /*M:OPENJS*/
+  const t = document.querySelector('.cr-model-selector__trigger');
+  if (!t) return 'NO_TRIGGER';
+  t.click();
+  return 'CLICKED';
+})()
+"""
+
+M_JS_SCROLL = r"""
+((name) => { /*M:SCROLL*/
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const items = [...document.querySelectorAll('.cr-model-selector__item[role="option"]')];
+  const t = items.find(el => {
+    const ne = el.querySelector('.cr-model-selector__item-name');
+    return ne && norm(ne.innerText) === norm(name);
+  });
+  if (!t) return JSON.stringify({ok: false, err: 'NOT_FOUND'});
+  t.scrollIntoView({block: 'center'});
+  const r = t.getBoundingClientRect();
+  return JSON.stringify({ok: true, rect: {x: r.x, y: r.y, w: r.width, h: r.height}});
+})(__NAME__)
+"""
+
+M_JS_POINT = r"""
+((name) => { /*M:POINT*/
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const items = [...document.querySelectorAll('.cr-model-selector__item[role="option"]')];
+  const t = items.find(el => {
+    const ne = el.querySelector('.cr-model-selector__item-name');
+    return ne && norm(ne.innerText) === norm(name);
+  });
+  if (!t) return JSON.stringify({ok: false, err: 'NOT_FOUND'});
+  const r = t.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) {
+    return JSON.stringify({ok: false, err: 'INVISIBLE', rect: {x: r.x, y: r.y, w: r.width, h: r.height}});
+  }
+  const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+  const el = document.elementFromPoint(cx, cy);
+  const inside = !!(el && (t === el || t.contains(el)));
+  let hitName = '';
+  const hitItem = el && el.closest ? el.closest('.cr-model-selector__item[role="option"]') : null;
+  if (hitItem) {
+    const ne = hitItem.querySelector('.cr-model-selector__item-name');
+    hitName = ne ? (ne.innerText || '').trim() : '';
+  }
+  return JSON.stringify({ok: inside, err: inside ? '' : 'NOT_HIT', cx: cx, cy: cy,
+                         rect: {x: r.x, y: r.y, w: r.width, h: r.height},
+                         hitTag: el ? el.tagName : '', hitName: hitName});
+})(__NAME__)
+"""
+
+M_JS_WAIT_FRAMES = "new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(() => r(1))); })"
+
+M_JS_UI = r"""
+(() => { /*M:UI*/
+  const topEl = document.querySelector('.workbuddy-topbar-title');
+  const top = topEl ? (topEl.innerText || '').trim() : '';
+  let busy = false;
+  for (const b of document.querySelectorAll('button')) {
+    const t = (((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))).replace(/\s+/g, ' ').trim();
+    if (/^(停止|停止生成|停止回答|停止输出|停止响应|正在生成)$/.test(t) || /停止生成|停止回答|正在生成/.test(t)) { busy = true; break; }
+  }
+  const ed = !!document.querySelector('[contenteditable="true"]');
+  const state = busy ? 'busy' : (ed ? 'ready' : 'loading');
+  return JSON.stringify({state: state, busy: busy, editor: ed, top: top});
+})()
+"""
+
+
+def model_norm(s) -> str:
+    """模型名归一化：全角空格转半角、折叠空白、trim、大小写不敏感。"""
+    return " ".join(str(s or "").replace("\u3000", " ").split()).strip().lower()
+
+
+def model_is_free(badge: str) -> bool:
+    return "免费" in str(badge or "")
+
+
+def model_ratio(badge: str):
+    """从徽标里解析倍率（如 0.08x → 0.08）；无倍率返回 None。"""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[xX倍]", str(badge or ""))
+    return float(m.group(1)) if m else None
+
+
+def match_model(target: str, items: list[dict], custom: list[str] | None = None):
+    """归一化匹配。返回 (action, hit)：
+    exact / substring → hit=item；multi → hit=并列候选列表；custom_unsupported → hit=菜单项列表；none → hit=[]。
+    """
+    nt = model_norm(target)
+    if not nt:
+        return "none", []
+    pairs = [(str(it.get("name") or ""), it) for it in (items or []) if str(it.get("name") or "").strip()]
+    exact = [it for nm, it in pairs if model_norm(nm) == nt]
+    if len(exact) == 1:
+        return "exact", exact[0]
+    if len(exact) > 1:
+        return "multi", exact
+    subs = [it for nm, it in pairs if nt in model_norm(nm)]
+    if len(subs) == 1:
+        return "substring", subs[0]
+    if len(subs) > 1:
+        return "multi", subs
+    cust = [c for c in (custom or []) if nt in model_norm(c)]
+    if cust:
+        return "custom_unsupported", cust
+    return "none", []
+
+
+def auto_rank_models(items: list[dict]) -> list[dict]:
+    """auto 选型排序：① 免费档（徽标含「免费」，倍率记 0）整体在计费档之前；② 同档倍率低者优先；
+    ③ 同倍率 DeepSeek 优先、其次 GLM，其余按页面顺序；名称只取 .cr-model-selector__item-name。"""
+    def key(it: dict):
+        badge = str(it.get("badge") or "")
+        free = model_is_free(badge)
+        ratio = model_ratio(badge)
+        tier = 0 if free else 1
+        r = 0.0 if free else (ratio if ratio is not None else 999.0)
+        nm = model_norm(it.get("name"))
+        if "deepseek" in nm or nm.startswith("ds"):
+            fam = 0
+        elif "glm" in nm:
+            fam = 1
+        else:
+            fam = 2
+        return (tier, r, fam, int(it.get("i", 0)))
+    return sorted(list(items or []), key=key)
+
+
+def _m_read(c) -> dict:
+    return _gate_json(c.ev(M_JS_STATE))
+
+
+def _m_ui(c) -> dict:
+    return _gate_json(c.ev(M_JS_UI))
+
+
+def _m_sleep(sec: float) -> None:
+    time.sleep(max(0.0, float(sec)))
+
+
+def _m_log(rec: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(MODEL_LOG), exist_ok=True)
+        with open(MODEL_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _m_popover_open(c) -> bool:
+    try:
+        st = _m_read(c)
+        return bool(st.get("ok") and st.get("popover"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _m_ensure_closed(c) -> bool:
+    """确保下拉弹层关闭：Esc（必要时补按）并回读确认 popover 消失。返回是否确认关闭。"""
+    try:
+        if not _m_popover_open(c):
+            return True
+        for _attempt in range(3):
+            for typ in ("keyDown", "keyUp"):
+                c.call("Input.dispatchKeyEvent", type=typ, key="Escape", code="Escape",
+                       windowsVirtualKeyCode=27, nativeVirtualKeyCode=27)
+            for _ in range(8):
+                _m_sleep(MODEL_POLL_STEP)
+                if not _m_popover_open(c):
+                    return True
+        return not _m_popover_open(c)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _m_check_idle(c, unsafe_busy: bool = False) -> None:
+    """非 ready 或 busy 一律拒绝 rc=3；判空闲约 300ms 间隔连读两次都空闲才放行。"""
+    ui1 = _m_ui(c)
+    st1 = str(ui1.get("state") or "")
+    if st1 == "busy":
+        if not unsafe_busy:
+            raise ModelError(3, "WorkBuddy 正在生成（busy），拒绝切换模型（--unsafe-busy 仅限人工）")
+        print("[model] WARNING: 已启用 --unsafe-busy（仅限人工）：当前 busy，跳过空闲复检", flush=True)
+        return
+    if st1 != "ready":
+        raise ModelError(3, f"当前页面非 ready（state={st1 or 'unknown'}，editor={ui1.get('editor')}），拒绝切换模型")
+    _m_sleep(MODEL_IDLE_WAIT)
+    ui2 = _m_ui(c)
+    st2 = str(ui2.get("state") or "")
+    if st2 != "ready":
+        raise ModelError(3, f"空闲复检未通过（约 {int(MODEL_IDLE_WAIT * 1000)}ms 后 state={st2 or 'unknown'}），拒绝切换模型")
+
+
+def _m_click_xy(c, x: float, y: float) -> None:
+    for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+        params = {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1}
+        if typ != "mouseMoved":
+            params["buttons"] = 1
+        c.call("Input.dispatchMouseEvent", **params)
+
+
+def _m_open(c) -> dict:
+    """打开模型下拉并返回枚举到的选项（含徽标/选中态）。打不开抛 ModelError(7)。"""
+    st0 = _m_read(c)
+    if not st0.get("ok"):
+        raise ModelError(7, "当前版本/皮肤不支持自动切换，请手动选择（未找到锚点 .cr-model-selector__trigger）")
+    if st0.get("popover") and st0.get("items"):
+        return st0
+    trig = st0.get("trigger") or {}
+    if float(trig.get("w", 0) or 0) > 0 and float(trig.get("h", 0) or 0) > 0:
+        _m_click_xy(c, float(trig.get("x", 0)) + float(trig.get("w", 0)) / 2.0,
+                    float(trig.get("y", 0)) + float(trig.get("h", 0)) / 2.0)
+    else:
+        c.ev(M_JS_TRIGGER_JS_CLICK)
+    st = st0
+    for _ in range(MODEL_POLL_MAX):
+        _m_sleep(MODEL_POLL_STEP)
+        st = _m_read(c)
+        if not st.get("ok"):
+            break
+        if st.get("popover") and st.get("items"):
+            return st
+    if not (st.get("ok") and st.get("popover") and st.get("items")):
+        c.ev(M_JS_TRIGGER_JS_CLICK)   # 兜底：JS click trigger 再轮询一轮
+        for _ in range(MODEL_POLL_MAX):
+            _m_sleep(MODEL_POLL_STEP)
+            st = _m_read(c)
+            if st.get("ok") and st.get("popover") and st.get("items"):
+                return st
+    raise ModelError(7, "无法打开模型下拉（当前版本/皮肤不支持自动切换，请手动选择）")
+
+
+def _m_click_target(c, item: dict, timeout: float = MODEL_READBACK_TIMEOUT) -> tuple[str, str]:
+    """滚动到目标项 → 等帧 → 重算坐标 + elementFromPoint 命中检查（不中拒点 rc=2）→ 真实鼠标点击 → 回读轮询。"""
+    name = str(item.get("name") or "")
+    jname = json.dumps(name, ensure_ascii=False)
+    scroll = _gate_json(c.ev(M_JS_SCROLL.replace("__NAME__", jname)))
+    if not scroll.get("ok"):
+        raise ModelError(2, f"滚动定位目标失败：{scroll.get('err') or scroll}（未点击）")
+    try:
+        c.ev_async(M_JS_WAIT_FRAMES, timeout_s=5.0)
+    except Exception:  # noqa: BLE001
+        pass
+    pt = _gate_json(c.ev(M_JS_POINT.replace("__NAME__", jname)))
+    if not pt.get("ok"):
+        hit = pt.get("hitName") or pt.get("hitTag") or pt.get("err") or "未知"
+        raise ModelError(2, f"滚动后命中检查未通过（elementFromPoint 命中={hit!r}，err={pt.get('err') or 'NOT_HIT'}）→ 拒点，不点击")
+    _m_click_xy(c, float(pt.get("cx", 0)), float(pt.get("cy", 0)))
+    t0 = time.time()
+    want = model_norm(name)
+    last = ""
+    while True:
+        st = _m_read(c)
+        last = str(st.get("triggerText") or "") if st.get("ok") else ""
+        if last and model_norm(last) == want:
+            return last, f"{time.time() - t0:.2f}s"
+        if time.time() - t0 >= timeout:
+            break
+        _m_sleep(MODEL_READBACK_STEP)
+    st = _m_read(c)
+    sel = [it.get("name") for it in (st.get("items") or []) if it.get("selected")]
+    raise ModelError(7, f"回读不一致（期望 {name!r}，实际 trigger={last!r}，当前 selected={sel or '无'}）；不做二次点击")
+
+
+def _m_finalize(c, ctx: dict, info: dict) -> None:
+    """finally 收尾：确保弹层关闭 + 写 logs/model_switch.log（不抛异常、不遮盖原错误）。"""
+    closed = False
+    try:
+        closed = _m_ensure_closed(c)
+        if not closed:
+            print("[model] WARNING: 未能确认模型弹层已关闭（Esc 后 popover 仍在），请人工检查页面", flush=True)
+    except Exception:  # noqa: BLE001
+        closed = False
+    rec = {"ts": _now_str()}
+    rec.update(ctx or {})
+    rec.update(info or {})
+    rec["popover_closed"] = closed
+    _m_log(rec)
+
+
+def _model_set_on(c, target: str, *, allow_paid=False, unsafe_busy=False,
+                  list_only=False, ctx=None) -> dict:
+    ctx = dict(ctx or {})
+    t0 = time.time()
+    info = {"from": "", "to": "", "mode": "list" if list_only else "set",
+            "result": "", "readback": "", "paid": None}
+    try:
+        if not list_only:
+            _m_check_idle(c, unsafe_busy=unsafe_busy)
+        st = _m_read(c)
+        if not st.get("ok"):
+            raise ModelError(7, "当前版本/皮肤不支持自动切换，请手动选择（未找到锚点 .cr-model-selector__trigger）")
+        cur = str(st.get("triggerText") or "").strip()
+        info["from"] = cur
+        if not list_only and target and model_norm(cur) == model_norm(target):
+            info.update({"to": cur, "readback": cur, "result": "noop"})
+            print(f"[model] 已是目标模型：{cur}（幂等 no-op：未打开下拉、未点击）")
+            return info
+        st = _m_open(c)
+        items = st.get("items") or []
+        custom = st.get("custom") or []
+        cur2 = str(st.get("triggerText") or "").strip() or cur
+        info["from"] = cur2
+        if list_only:
+            print("[model] 可选模型（实时枚举，仅干跑不点击）：")
+            for it in items:
+                mark = "★当前" if it.get("selected") else "     "
+                print(f"  {mark} {it.get('name', '')}  [{it.get('badge') or '无徽标'}]")
+            for cst in custom:
+                print(f"  [菜单项·不支持切换] {cst}")
+            info.update({"to": cur2, "readback": cur2, "result": "list"})
+            return info
+        act, hit = match_model(target, items, custom)
+        if act in ("exact", "substring"):
+            item = hit
+        elif act == "multi":
+            cands = "、".join(str(x.get("name")) for x in hit)
+            raise ModelError(7, f"关键词 {target!r} 命中多个模型（{cands}）；请给出更完整的名称")
+        elif act == "custom_unsupported":
+            raise ModelError(7, f"{target!r} 匹配到菜单项 {hit}（.cr-menu-item 类，如「配置自定义模型」）：不支持自动切换，请手动配置")
+        else:
+            names = "、".join(str(x.get("name")) for x in items) or "无"
+            raise ModelError(7, f"下拉里没有匹配 {target!r} 的模型（候选：{names}）")
+        name = str(item.get("name") or "")
+        badge = str(item.get("badge") or "")
+        free = model_is_free(badge)
+        info.update({"to": name, "badge": badge, "paid": not free})
+        print(f"[model] 目标：{name}  徽标/倍率：{badge or '（无徽标=计费档，倍率未知）'}  计费档：{'否（免费）' if free else '是'}")
+        if not free and not allow_paid:
+            raise ModelError(7, f"目标 {name} 属非免费档（徽标/倍率：{badge or '未知'}）；默认拒绝切到计费档，确需切换请显式加 --allow-paid")
+        if model_norm(name) == model_norm(cur2):
+            info.update({"readback": cur2, "result": "noop"})
+            print(f"[model] 已是目标模型：{cur2}（幂等 no-op：未点击）")
+            return info
+        rb, el = _m_click_target(c, item)
+        info.update({"to": name, "readback": rb, "result": "switched"})
+        print(f"[model] 已切换：{cur2} → {rb}（回读一致，耗时 {el}）")
+        return info
+    except ModelError as e:
+        info.update({"result": "fail", "rc": e.rc, "error": str(e)})
+        raise
+    finally:
+        info["elapsed"] = round(time.time() - t0, 2)
+        _m_finalize(c, ctx, info)
+
+
+def _model_auto_on(c, *, dry_run=False, unsafe_busy=False, ctx=None) -> dict:
+    ctx = dict(ctx or {})
+    t0 = time.time()
+    info = {"from": "", "to": "", "mode": "auto", "result": "", "readback": "", "paid": None}
+    try:
+        _m_check_idle(c, unsafe_busy=unsafe_busy)
+        st = _m_read(c)
+        if not st.get("ok"):
+            raise ModelError(7, "当前版本/皮肤不支持自动切换，请手动选择（未找到锚点 .cr-model-selector__trigger）")
+        cur = str(st.get("triggerText") or "").strip()
+        info["from"] = cur
+        # auto 必须实时枚举徽标/倍率做排序（每次现读，不缓存）
+        st = _m_open(c)
+        items = st.get("items") or []
+        if not items:
+            raise ModelError(7, "模型下拉里没有可选模型，无法 auto 选型")
+        ranked = auto_rank_models(items)
+        print("[model] auto 排序（实时枚举，不缓存）：")
+        for idx, it in enumerate(ranked, 1):
+            print(f"  {idx}. {it.get('name', '')}  [{it.get('badge') or '无徽标'}]")
+        winner = ranked[0]
+        name = str(winner.get("name") or "")
+        badge = str(winner.get("badge") or "")
+        free = model_is_free(badge)
+        any_free = any(model_is_free(it.get("badge")) for it in items)
+        info.update({"to": name, "badge": badge, "paid": not free})
+        if not free and not any_free:
+            print(f"[model] WARNING: 下拉里没有任何免费档 → auto 按低倍率选计费档 {name}（徽标/倍率：{badge or '未知'}）", flush=True)
+        if dry_run:
+            info.update({"readback": cur, "result": "dry-run"})
+            print(f"[model] --dry-run：auto 将选 {name}（未切换）")
+            return info
+        if model_norm(cur) == model_norm(name):
+            info.update({"readback": cur, "result": "noop"})
+            print(f"[model] 已是目标模型：{cur}（auto 选型 {name}；幂等 no-op：未点击）")
+            return info
+        rb, el = _m_click_target(c, winner)
+        info.update({"readback": rb, "result": "switched"})
+        print(f"[model] 已切换（auto）：{cur} → {rb}（回读一致，耗时 {el}）")
+        return info
+    except ModelError as e:
+        info.update({"result": "fail", "rc": e.rc, "error": str(e)})
+        raise
+    finally:
+        info["elapsed"] = round(time.time() - t0, 2)
+        _m_finalize(c, ctx, info)
+
+
+def _model_ensure_on(c, required: str, allow_paid: bool = False, ctx=None) -> tuple[bool, str, dict]:
+    """push 前比对/切换（调用方已打开连接）：required 为具体名称或 'auto'。
+    成功返回 (True, detail, info)；失败返回 (False, 'ABORT_MODEL_SWITCH(rc=N): ...', info)。"""
+    req = str(required or "").strip()
+    if not req:
+        return True, "", {}
+    try:
+        if req.lower() == "auto":
+            info = _model_auto_on(c, ctx=ctx)
+        else:
+            info = _model_set_on(c, req, allow_paid=allow_paid, ctx=ctx)
+        if info.get("result") == "noop":
+            return True, f"已是目标模型 {info.get('to')}（无需切换）", info
+        return True, f"模型已切换 {info.get('from')} → {info.get('to')}（回读 {info.get('readback')}）", info
+    except ModelError as e:
+        return False, f"ABORT_MODEL_SWITCH(rc={e.rc}): {e}", {"rc": e.rc, "error": str(e)}
+
+
+def model_get(agent: str = "workbuddy", _cdp=None) -> tuple[int, str]:
+    """只读当前模型（实时读 DOM，不缓存）。返回 (rc, 模型名)。"""
+    c = None
+    try:
+        c = _cdp if _cdp is not None else open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        print(f"[model] 通道不可用：{type(e).__name__}: {e}")
+        return 7, ""
+    try:
+        st = _m_read(c)
+        if not st.get("ok"):
+            print("[model] 当前版本/皮肤不支持自动切换，请手动选择（未找到锚点 .cr-model-selector__trigger）")
+            return 7, ""
+        cur = str(st.get("triggerText") or "").strip()
+        print(f"[model] 当前模型（实时读取，不缓存）：{cur or '(未读到模型名)'}")
+        return (0 if cur else 7), cur
+    except Exception as e:  # noqa: BLE001
+        print(f"[model] 读取失败：{type(e).__name__}: {e}")
+        return 7, ""
+    finally:
+        if _cdp is None and c is not None:
+            c.close()
+
+
+def model_set(agent: str = "workbuddy", target: str = "", *, allow_paid=False,
+              unsafe_busy=False, list_only=False, _cdp=None) -> int:
+    try:
+        c = _cdp if _cdp is not None else open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        print(f"[model] 通道不可用：{type(e).__name__}: {e}")
+        return 7
+    try:
+        try:
+            _model_set_on(c, target, allow_paid=allow_paid, unsafe_busy=unsafe_busy, list_only=list_only)
+            return 0
+        except ModelError as e:
+            print(f"[model] 失败（rc={e.rc}）：{e}")
+            return e.rc
+    finally:
+        if _cdp is None:
+            c.close()
+
+
+def model_auto(agent: str = "workbuddy", *, dry_run=False, unsafe_busy=False, _cdp=None) -> int:
+    try:
+        c = _cdp if _cdp is not None else open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        print(f"[model] 通道不可用：{type(e).__name__}: {e}")
+        return 7
+    try:
+        try:
+            _model_auto_on(c, dry_run=dry_run, unsafe_busy=unsafe_busy)
+            return 0
+        except ModelError as e:
+            print(f"[model] 失败（rc={e.rc}）：{e}")
+            return e.rc
+    finally:
+        if _cdp is None:
+            c.close()
+
+
+def send_text_with_model(agent: str, text: str, expected_chat: str | None = None,
+                         allow_any_chat: bool = False, model_required: str = "",
+                         allow_paid: bool = False, ws: str = "", tid: str = ""):
+    """同一 CDP 连接内：如需切模型先切（原子/回读/日志），再走会话归属原子闸发送。
+    返回 (ok, detail, model_info)。模型失败时 ok=False 且 detail 形如 'ABORT_MODEL_SWITCH(rc=7): ...'，不发送。"""
+    if not _agent_ok(agent):
+        return False, ONLY_WB_MSG, None
+    kw = str(expected_chat or "").strip()
+    if not kw and not allow_any_chat:
+        return False, ABORT_NO_CHAT_MSG, None
+    try:
+        c = open_cdp(agent)
+    except Exception as e:  # noqa: BLE001
+        return False, f"通道暂不可达：{type(e).__name__}: {e}", None
+    info = None
+    try:
+        req = str(model_required or "").strip()
+        if req:
+            ok_m, det_m, info = _model_ensure_on(c, req, allow_paid=allow_paid, ctx={"ws": ws, "tid": tid})
+            if not ok_m:
+                return False, det_m, info
+        ok, detail = _send_text_on(c, text, kw, allow_any_chat)
+        return ok, detail, info
+    finally:
+        c.close()
+
+
 # ----------------------------------------------------------------------------- CLI
 def _parse_flags(argv: list[str]) -> tuple[list[str], dict]:
     """极简参数解析：返回 (位置参数, 选项)。支持 --k v / --k=v / --flag。"""
@@ -1442,18 +2399,43 @@ def main(argv=None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
+    if argv[0] in ("--version", "-V", "-v", "version"):
+        print(VERSION_LINE)
+        return 0
     cmd = argv[0]
     if cmd == "status":
+        _, opt = _parse_flags(argv[1:])
+        repair = bool(opt.get("repair"))
+        rc = 0
         for ag in AGENTS:
             r = check(ag)
-            print(f"[{ag}] {'可用' if r['ok'] else '不可用'} — {r['detail']}")
-        return 0
+            stg = r.get("stage") or ""
+            print(f"[{ag}] {'可用' if r['ok'] else '不可用'}（stage={stg or '-'}） — {r['detail']}")
+            if not r["ok"]:
+                if repair:
+                    # v6.0（P0-2）：仅 status --repair / guard 显式 relaunch=True（且只有 stage=port 才会真拉起）
+                    ok, why = ensure_agent(ag, relaunch=True)
+                    print(f"[status] --repair 拉起 {ag}：{'成功' if ok else '失败'} — {why}")
+                    rc = 0 if ok else 2
+                else:
+                    rc = 2
+                    if stg == "port":
+                        print("[status] 提示：端口未开；可运行 `python bridge.py status --repair` 或 `python bridge.py guard` 拉起")
+                    else:
+                        print(f"[status] 提示：{RECOVERY_HINT.get(stg, '请人工检查 WorkBuddy 窗口')}")
+                        print("[status] 恢复命令：`python bridge.py newchat workbuddy`（首页无会话时新建任务会话）；"
+                              "登录/弹窗请先在窗口处理")
+        return rc
     if cmd == "send":
-        if len(argv) < 3:
-            print("用法: bridge.py send workbuddy \"消息\"")
+        pos, opt = _parse_flags(argv[1:])
+        if len(pos) < 2:
+            print("用法: bridge.py send workbuddy \"消息\" --chat \"会话关键词\" [--allow-any-chat]")
             return 1
-        ok, detail = send_text(argv[1], argv[2])
+        ok, detail = send_text(pos[0], pos[1], expected_chat=str(opt.get("chat", "") or ""),
+                               allow_any_chat=bool(opt.get("allow-any-chat")))
         print(("[完成] " if ok else "[失败] ") + detail)
+        if not ok and "ABORT_NO_CHAT_GUARD" in detail:
+            return 1
         return 0 if ok else 2
     if cmd == "tail":
         ag = argv[1] if len(argv) > 1 else "workbuddy"
@@ -1461,13 +2443,36 @@ def main(argv=None) -> int:
         print(read_tail(ag, n))
         return 0
     if cmd == "ping":
-        targets = list(AGENTS) if len(argv) < 2 or argv[1] in ("both", "all") else [argv[1]]
+        targets = list(AGENTS) if len(argv) < 2 or argv[1] in ("both", "all") or argv[1].startswith("--") else [argv[1]]
+        _, opt = _parse_flags(argv[1:])
         rc = 0
         for ag in targets:
-            ok, detail = ping(ag)
+            ok, detail = ping(ag, expected_chat=str(opt.get("chat", "") or ""))
             print(("[完成] " if ok else "[失败] ") + detail)
             rc = rc or (0 if ok else 2)
         return rc
+
+    if cmd == "model":
+        pos, opt = _parse_flags(argv[1:])
+        sub = pos[0] if pos else ""
+        if sub in ("get", "current"):
+            rc, _ = model_get("workbuddy")
+            return rc
+        if sub in ("list", "ls"):
+            return model_set("workbuddy", "", list_only=True)
+        if sub == "set":
+            if len(pos) < 2:
+                if opt.get("list"):
+                    return model_set("workbuddy", "", list_only=True)
+                print("用法: bridge.py model set <名称> [--allow-paid] [--unsafe-busy] [--list]")
+                return 1
+            return model_set("workbuddy", pos[1], allow_paid=bool(opt.get("allow-paid")),
+                             unsafe_busy=bool(opt.get("unsafe-busy")), list_only=bool(opt.get("list")))
+        if sub == "auto":
+            return model_auto("workbuddy", dry_run=bool(opt.get("dry-run")),
+                              unsafe_busy=bool(opt.get("unsafe-busy")))
+        print("用法: bridge.py model get | set <名称> [--allow-paid] [--unsafe-busy] [--list] | auto [--dry-run] | list")
+        return 1
 
     # ---------------- v2 命令 ----------------
     if cmd == "newchat":
@@ -1500,25 +2505,27 @@ def main(argv=None) -> int:
         return 0 if ok else 2
 
     if cmd == "interrupt":
-        if len(argv) < 3:
-            print("用法: bridge.py interrupt workbuddy \"新消息\" [--wait 15]")
+        pos, opt = _parse_flags(argv[1:])
+        if len(pos) < 2:
+            print("用法: bridge.py interrupt workbuddy \"新消息\" [--wait 15] --chat \"会话关键词\"")
             return 1
-        _, opt = _parse_flags(argv[1:])
-        ag = argv[1]
-        text = argv[2]
-        ok, detail = interrupt_and_send(ag, text, wait=float(opt.get("wait", 15)))
+        ag, text = pos[0], pos[1]
+        ok, detail = interrupt_and_send(ag, text, wait=float(opt.get("wait", 15)),
+                                        expected_chat=str(opt.get("chat", "") or ""),
+                                        allow_any_chat=bool(opt.get("allow-any-chat")))
         print(("[完成] " if ok else "[失败] ") + detail)
         return 0 if ok else 2
 
     if cmd == "ask":
-        if len(argv) < 3:
-            print("用法: bridge.py ask workbuddy \"消息\" [--timeout 240]")
+        pos, opt = _parse_flags(argv[1:])
+        if len(pos) < 2:
+            print("用法: bridge.py ask workbuddy \"消息\" [--timeout 240] --chat \"会话关键词\"")
             return 1
-        _, opt = _parse_flags(argv[1:])
-        ag = argv[1]
-        text = argv[2]
+        ag, text = pos[0], pos[1]
         timeout = float(opt.get("timeout", 240))
-        ok, detail, tail = ask(ag, text, timeout=timeout)
+        ok, detail, tail = ask(ag, text, timeout=timeout,
+                               expected_chat=str(opt.get("chat", "") or ""),
+                               allow_any_chat=bool(opt.get("allow-any-chat")))
         print(("[完成] " if ok else "[失败] ") + detail)
         if tail:
             print("—— 页面尾巴 ——")
@@ -1570,12 +2577,18 @@ def main(argv=None) -> int:
     if cmd == "report":
         pos, opt = _parse_flags(argv[1:])
         if len(pos) < 2:
-            print("用法: bridge.py report <workbuddy|-> \"内容\" [--task T…] [--pct 50] [--stage read|parse|write|verify] [--ws <工作区>]")
+            print("用法: bridge.py report <workbuddy|-> \"内容\" [--task T…] [--pct 0-100 整数] "
+                  "[--stage read|parse|write|verify|done] [--ws <工作区>]")
             return 1
         ag = "" if pos[0] in ("-", "none") else pos[0]
         ws_arg = str(opt.get("ws", "") or "")
-        rec = append_report(text=pos[1], agent=ag, task=str(opt.get("task", "")),
-                            pct=opt.get("pct"), ws=ws_arg, stage=str(opt.get("stage", "") or ""))
+        try:
+            rec = append_report(text=pos[1], agent=ag, task=str(opt.get("task", "")),
+                                pct=opt.get("pct"), ws=ws_arg, stage=str(opt.get("stage", "") or ""))
+        except ValueError as e:
+            # v6.0（P1-8 / S15）：pct / stage 参数非法 → rc=1，不写报告箱
+            print(f"[report] 参数错误：{e}")
+            return 1
         print("[report] 已记录：" + json.dumps(rec, ensure_ascii=False))
         return 0
 
