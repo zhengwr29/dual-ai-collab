@@ -3,9 +3,9 @@ name: dual-ai-collab
 description: 豆包作主控，经本机 CDP(9223) 后台驱动 WorkBuddy：派任务卡、护航催办、产物验收归档、改派/作废、双评、看板、双向消息箱。用户提到「双智能体/让 WorkBuddy 干活/派任务给另一个 AI/双评/继续跑队列」时用。仅本机 Windows，已剔除 Loomy。
 ---
 
-# 双智能体协同 v6.1.0（dab = Doubao Agent Bridge）
+# 双智能体协同 v6.0→v6.1.1（dab = Doubao Agent Bridge）
 
-> v6.1.0（2027-01-02，v6.0→v6.1.0 增双向消息箱）：WorkBuddy 5.14.3 实测（最低版本见 `scripts\version.py` 的 `WB_MIN`）。细节读 `references\操作手册.md`。
+> v6.1.1（2027-01-02，消息箱缺陷修复，见手册 10.5）：WorkBuddy 5.14.3 实测（最低版本见 `scripts\version.py` 的 `WB_MIN`）。细节读 `references\操作手册.md`。
 > 脚本目录记 `$S`（本技能 `scripts\`），`$py` 为 Python 3.9+，工作区 `$ws`。
 
 ## 决策表（该用哪个脚本/命令）
