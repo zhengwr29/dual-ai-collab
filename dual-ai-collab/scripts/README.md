@@ -1,6 +1,23 @@
-# 双智能体协同工具包（dab v5.0 = Doubao Agent Bridge）
+# 双智能体协同工具包（dab v6.0 = Doubao Agent Bridge）
 
-> **v5.0（2026-12-30，当前版本）**：① 彻底剔除 Loomy，只支持 WorkBuddy；② 适配 **WorkBuddy 5.14.2** CDP 端口开启机制（`_launch_env` 注入 `NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223`，解决自动拉起失败/杀进程循环）；③ `wb_chat.py` 适配 5.14.2 子元素 `_selected_xxx` 选中态，`★` 正常显示；④ `dab.py doctor` 改走 `bridge.check` 真实探测，消除误报；⑤ `bridge._norm_ws` 统一 `realpath` 解析 junction（与 `dab.ws_root` 一致），避免 `serve --ws` 跨路径写法误判 403；⑥ 新增 `test_guard_fix.py`（20 项），`test_wb_chat_offline.py` 增至 14 项，一键回归共 **12 套件全绿**，并在 WorkBuddy 5.14.2 真机走通 `ping/newchat/ask/wb_chat/push/escort 自动验收归档/reports/watch/stop` 全流程。
+> **v6.0（2027-01-02，当前版本）**：基于 **WorkBuddy 5.14.3** 实测（最低支持版本见 `version.py` 的 `WB_MIN`）。第一批改动：
+> ① **P0-1 会话归属原子闸**：`bridge.send_text(..., expected_chat=...)` 空值 fail-closed 直接拒绝（`ABORT_NO_CHAT_GUARD`）；同一 CDP 连接内写入前早退校验，点发送那次把「读顶栏 + 判 busy + 验 editor 文本 + 点发送按钮」合并进单次 `Runtime.evaluate` 同步 JS，发送后回读仅告警；`wb_chat.py` 空 keyword 拒绝、send 单连接直调原子闸、switch 补多命中/不可见与遮挡拒点/切前打印 busy；`dab.py` 的 `push --live / escort / revise --live / run` 全部透传 `--chat`（默认必须显式有，state 缺省读取，否则 rc=3；仅显式 `--allow-any-chat` 放行并 WARNING；被切窗 `ABORT_WRONG_CHAT` 不重发不耗 nudges，`--chat-strict` 直接 rc=3）。
+> ② **P0-2 禁止误杀**：`ensure_agent` 默认 `relaunch=False`；仅 `guard` 与 `status --repair` 显式 `relaunch=True`；`find_page` 连续 3 次探测（间隔 0.5s、单次超时 1.5s）才判离线。
+> ③ **P1-9 模型选择**：新增 `bridge.py model get | list | set <名称> [--allow-paid] [--unsafe-busy] | auto [--dry-run] [--unsafe-busy]`（锚点 `.cr-model-selector__trigger`、只认 `role="option"`、`.cr-menu-item` 不支持；幂等/归一化/多命中拒绝、滚动后重算坐标+`elementFromPoint` 命中、回读轮询、finally Esc 关弹层、计费保护、rc=7/3/2、日志 `logs/model_switch.log`）；`dab.py send --model`、`push --live` 发送前比对/切换（失败 rc=7 不发送，成功写 state `last_model` 与任务 `model_switched`）、DONE 可选 `actual_model`。
+> ④ **P1-4 版本收敛**：`scripts/version.py` 单一来源（`__version__=6.0.0`、`WB_TESTED=5.14.3`、`WB_MIN`=最低支持版本）；bridge/dab/wb_chat `--version`；`doctor` 探测 WorkBuddy 版本比对（fail-soft）；清理旧版本标注与残留。
+> ⑤ **P1-8 报告口校验**：`append_report` 的 `pct` 强制 int 夹取 0–100（非数字报错），`stage` 枚举补 `done`（非法报错）；CLI rc=1、HTTP 400；任务卡模板与 SKILL 同步。
+> ⑥ **P2 两项**：`wait_file.py` 默认基线=启动时刻（`--allow-existing` 才接旧文件）；`watch_reply.py` 稳定复扫 + `--ext/--exclude`。
+> 回归新增 4 个离线套件（`test_atomic_gate.py`、`test_dab_chat_model.py`、`test_model_switch.py`、`test_version_report.py`），一键回归共 **16 套件**。
+> 
+> **v6.0 第二批（2027-01-02）**：
+> ① **P1-1 页面状态机**：`bridge.check()` 单次 DOM 采样归类 `ready/home/loading/modal/login/page/port/unknown`（只读，不点不写）；`status` 不可用时返回 rc=2 并打印恢复命令（`python bridge.py newchat workbuddy` 等）；`ensure_agent` 以 `check().ok` 为准、`guard` 仅 `stage=port` 才拉起（其余只告警一次+指引）；`escort/wait_reply/ask` 首轮无 editor 立即 rc=2 并给指引；`push` 遇首页提示先 newchat；`wb_chat.py list` 输出 `STATE=...`、非 ready rc=2、`--json` 增 `state`。
+> ② **P1-2 通用产物**：`dab send --out-kind csv|text|md`（`--columns/--key` 仅 csv 必填；text/md 用 `--min-bytes`/`--expect` 可多次）；任务卡按 kind 切文案并在第一节内联产物路径/口径、第三节豁免本任务专属报告箱；`verify/collect` 支持 `--expect-sha256`；`verify` 记录 `verified_digests`，`collect` 归档前比对摘要（不一致拒绝归档并报期望/实际 sha 前 16 位、不改状态、可重验覆盖；旧任务缺字段仅 WARN 放行）；`compare` 明确只支持 CSV。
+> ③ **P1-3 escort 单实例锁**：`logs/escort_<tid>.lock`（pid+心跳），同 pid 可重入、死 pid 自动接管、活异 pid 拒绝（rc=1）。
+> ④ **P1-5 实时看板**：`dab.py board <ws> [--json] [--stale-sec 180]` 即时合成（只读 state 的 `last_model`、不连 CDP、不新增状态文件），停滞标红并给建议；escort 退出打印摘要并追加到 `<ws>/进度.md`。
+> ⑤ **P1-6 文档分层**：`SKILL.md` 正文 ≤ 8KB（防停工铁律 / ABORT_WRONG_CHAT / 返回码 / 决策表），细节下沉 `references/操作手册.md`，`test_version_report.py` 加机检。
+> ⑥ **P1-7 真机用例隔离**：真机用例放 `tests/live/live_run.py`，仅 `run_all_tests.ps1 -Live` 运行（默认离线 17 套件不碰真机）；离线补测见 `test_v6_batch2.py`（81 项）。
+
+> **v5.0 历史（2026-12-30）**：彻底剔除 Loomy，只支持 WorkBuddy；适配 WorkBuddy 5.14.x 调试端口开启机制（`_launch_env` 注入 `NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223`）；`wb_chat.py` 适配子元素 `_selected_xxx` 选中态；`doctor` 改走 `bridge.check` 真实探测；`bridge._norm_ws` 统一 `realpath` 解析 junction。
 
 > **2026-12-30 变更：已剔除 Loomy，只对接 WorkBuddy。** `dab.py --to` 与 `bridge.py` 的 agent 参数只接受 `workbuddy`；传 `loomy` 会报错拒绝（`--to 只能是 workbuddy`，`只支持 workbuddy（Loomy 支持已剔除）`）。端口 9222、`textarea` 写入、`LOOMY_*` 脚本、`KILL_PREFIX['loomy']`、`DAB_LOOMY_EXE`、`_cdp_push` 等已从代码移除；旧工作区里残留的 `to=loomy` 历史任务，`run` 会跳过不动。下文历史章节里出现的 Loomy 均为当时记录，不再代表现行能力。
 
@@ -30,9 +47,16 @@
 |---|---|
 | `dab.py` | 调度器（单文件，只用 Python 标准库）；任务卡第四节=v3“开工必须先报 pct=0”（v4 指向本工作区专属报告箱）；含 `escort` 自动护航（v4）与 `run` 串行任务队列（v4） |
 | `bridge.py` | **后台驱动 v4**：CDP 直接控制 WorkBuddy(9223)（已剔除 Loomy），不抢焦点；WorkBuddy 结构化观测回复卡片、`newchat`/`reply`、看门狗、主动报告服务（v4 支持按工作区 `--ws` 写/读报告箱）、启动守护 |
-| `wb_chat.py` | 多会话防串话安全闸（`list`/`switch`/`send`；5.14.2 子元素选中态识别，错会话 ABORT 拒发） |
-| `tests/test_guard_fix.py` | 守护与拉起修复离线测试 **20 项**（隐藏窗口/按前缀 taskkill/退避冷却/只巡 WorkBuddy/`_launch_env` 5.14.2 环境变量/NTFS junction realpath） |
-| `tests/test_wb_chat_offline.py` | `wb_chat` 多会话安全闸离线测试 **14 项**（错会话/忙/无输入框拒发、5.14.2 子元素 `_selected_` 识别 `★` 等） |
+| `wb_chat.py` | 多会话防串话安全闸（`list`/`switch`/`send`；5.14.3 子元素选中态识别，空关键词 fail-closed，send 单连接原子闸，switch 多命中/不可见/遮挡拒点；**v6.0 第二批** `list` 首行输出 `STATE=<状态>`、非 ready 返回 rc=2 并给恢复指引、`--json` 带 `state`） |
+| `version.py` | **v6.0** 版本单一来源（`__version__` / `WB_TESTED` / `WB_MIN` / `VERSION_LINE`） |
+| `tests/test_guard_fix.py` | 守护与拉起修复离线测试 **21 项**（默认不杀 D0 + 隐藏窗口/按前缀 taskkill/退避冷却/只巡 WorkBuddy/`_launch_env` 5.14.3 环境变量/NTFS junction realpath） |
+| `tests/test_wb_chat_offline.py` | `wb_chat` 多会话安全闸离线测试 **14 项**（空关键词拒绝、错会话/忙/无输入框拒发、5.14.3 子元素 `_selected_` 识别 `★` 等） |
+| `tests/test_atomic_gate.py` | **v6.0 P0-1** 原子闸离线测试 **38 项**（fake CDP 断言校验与点击同一次 ev、各类 ABORT 不重发、发送后回读仅告警、switch 三缺陷、send 单连接直调与返回码映射） |
+| `tests/test_dab_chat_model.py` | **v6.0 dab** 会话/模型离线测试 **25 项**（`--chat` fail-closed、`--allow-any-chat`、被切窗不耗 nudges/`--chat-strict`、push 模型切换 rc=7、state `last_model` 兼容、`_bridge_send` 打桩兼容） |
+| `tests/test_model_switch.py` | **v6.0 P1-9** 模型选择离线测试 **42 项**（幂等、回读延迟归一化、滚动重算坐标+命中检查、菜单项隔离、多命中/未找到、计费保护、busy/非 ready、锚点缺失、回读不一致不二次点击、Esc 关弹层、list 干跑、auto 排序、DONE `actual_model`） |
+| `tests/test_version_report.py` | **v6.0 P1-4/P1-8** 版本与报告口离线测试（`--version` 一致、`detect_workbuddy_version` fail-soft、文档残留、`append_report` pct/stage 校验、CLI rc=1、HTTP 400） |
+| `tests/test_v6_batch2.py` | **v6.0 第二批** 离线测试 **81 项**（P1-1 页面状态机各 stage 与 list/escort 非 ready、P1-2 通用产物/摘要篡改与重验/旧任务放行/`--expect-sha256`/compare 非 csv、P1-3 escort 锁重入/异 pid/死 pid、P1-5 board 标红与字段、P1-6 SKILL 体积与关键词、P1-7 live 分层与 `-Live` 开关） |
+| `tests/live/live_run.py` | **v6.0 第二批** 真机只读/受控用例（`@manual` 标注、结果写 `logs/live_<YYYYMMDD>.json/.log`）；仅 `run_all_tests.ps1 -Live` 调用，默认离线回归不碰真实窗口 |
 | `tests/run_demo.py` | 端到端演练脚本（用模拟智能体把全流程跑一遍，不碰真实软件） |
 | `tests/test_edge.py` | 边界测试（验收闸门、超时、串单等 12 项） |
 | `tests/test_bridge_v2.py` | bridge v2 离线测试（报告箱、事件格式、看门狗 JS 等 16 项，不碰真实软件） |
@@ -127,21 +151,22 @@ python $dab compare $ws T20261227-001 T20261227-002 --key 密号 --value 得分 
 | 命令 | 干什么 |
 |---|---|
 | `init <ws>` | 建目录和 state.json |
-| `send <ws> --to … --title … --brief …` | 建任务卡 + 派工单，状态=已派单 |
-| `push <ws> <tid> [--live] [--force]` | 把敲门语送进对方窗口（默认干跑）。**v3**：`--live` 前先查对方忙闲，正忙就**拒发**（不塞进正在生成的对话）并返回 rc=3；确要硬塞加 `--force`。**v4.4（J-4）**：查忙闲失败（CDP 超时等）也默认**拒发**，**v4.5（J-4r）** 该失败返回独立码 **8**（与 3 对方真忙区分）；`--force` 跳过忙闲检查 |
+| `send <ws> --to … --title … --brief …` | 建任务卡 + 派工单，状态=已派单。**v6.0 第二批（P1-2）**：`--out-kind csv\|text\|md`（默认 csv）；`--columns/--key` 仅 csv 必填，csv 仍可用 `--min-rows`；text/md 用 `--min-bytes`、`--expect <子串>`（可多次）；任务卡按 kind 切验收口径并在第一节内联产物路径/口径、第三节豁免本任务专用报告箱 |
+| **`board <ws> [--json] [--stale-sec 180]`** | **v6.0 第二批（P1-5）** 实时看板：只读 `state.json`（含 `last_model` 缓存）与文件即时合成，不连 CDP、不新增状态文件；每行显示 任务→状态→最后报告 pct/stage/距今→DONE/产物→建议下一步；最后报告超过 `--stale-sec` 秒标红并给催办/检查建议；`--json` 输出结构化 |
+| `push <ws> <tid> [--live] [--force]` | 把敲门语送进对方窗口（默认干跑）。**v6.0 第二批**：通道检查遇 `stage=home` 明确提示先 `python bridge.py newchat workbuddy`（modal/loading/login 各有提示）；**v3**：`--live` 前先查对方忙闲，正忙就**拒发**（不塞进正在生成的对话）并返回 rc=3；确要硬塞加 `--force`。**v4.4（J-4）**：查忙闲失败（CDP 超时等）也默认**拒发**，**v4.5（J-4r）** 该失败返回独立码 **8**（与 3 对方真忙区分）；`--force` 跳过忙闲检查 |
 | `ack <ws> <tid>` | 手动标记"已接单" |
 | `status <ws> [--json]` | 任务看板（自动感应 DONE 文件） |
 | `wait <ws> <tid> [--timeout N] [--interval N] [--auto]` | 轮询等交卷；超时/超截止返回码 2/3 |
 | **`escort <ws> <tid> [--timeout 1800] [--interval 2] [--max-nudges 2] [--stuck-sec 300] [--auto-stop]`** | **v4 自动护航（仅 WorkBuddy）**：盯对方每轮回复结束 → 看到**新的** DONE 文件就自动 `verify`+`collect`（rc=0）；回复完了还没产物 → 自动发【催办】（带结果文件与 DONE 绝对路径），最多催 `--max-nudges` 次；催完仍无 → rc=4；超时 rc=2。**v4**：退回后必须等 DONE 真的变了才再验收（防死循环）；DONE `status=blocked` → 不催、直接升级 **rc=5**；边跑边播报 `[进度] pct=…`；`--stuck-sec` 秒内 busy 且卡片/页面全无变化 → 告警一次（加 `--auto-stop` 则停手并给它发【续跑】）；超时 80% 与到截止各提醒一次 |
-| **`run <ws> [--tasks "T1,T2"] [--timeout 1800] [--interval 2] [--max-nudges 2] [--stuck-sec 300] [--auto-stop] [--no-newchat] [--idle-wait 300] [--resume] [--log 文件]`** | **v4 串行任务队列（仅 WorkBuddy）**：把工作区里未归档的 WorkBuddy 任务按任务号逐个跑——每个先 `newchat`（除非 `--no-newchat`）→ `push --live`（对方忙则等，最多 `--idle-wait` 秒）→ `escort`；rc=0 继续下一个；遇到 blocked(5)/催尽(4)/超时(2)/其他 → 队列暂停并返回该码。日志默认写 `<ws>\logs\run_<YYYYMMDD>.log`（同时打到控制台）。**v4.3**：默认队列自动跳过「已阻塞待人工」任务（`--tasks` 显式点名才重试）；每步进度写 `<ws>\logs\queue_state.json`（planned/done/skipped_blocked/pending/paused_at/pause_reason/rc）；`--resume` 从上次 pending 接着跑；忙等时只打一行等待提示，不再每轮刷整段敲门语。**v4.4**：计划前先 `_sync` 全部任务（blocked 后对方重写 DONE → 自动识别待验收；`--tasks` 点名也先刷状态）；已交卷待验收的任务不 `newchat`/不重推、直接 escort 验收归档；只剩 blocked / 空队列早退也写 `queue_state.json`，`--resume` 遇 blocked-only 返回 5；`--resume` 过滤不存在的 pending 会打印忽略了哪些。**v4.5**：进入队列先抢 `logs/run.lock`（活进程占锁 → 打印“已有另一个 run 在跑”返回 1；过期锁回收；退出释放）；Ctrl-C 中断 → `queue_state.json` 写 `rc=130`/`paused_at=当前任务`/`pause_reason="用户中断（Ctrl-C）"`，返回 130，`--resume` 续跑；默认队列跳过「已退回且 DONE 未重写」任务写 `skipped_returned`（只剩它们时返回 2；`--tasks` 点名只 escort 不重推）；push 遇 rc=3（真忙）/rc=8（查忙闲失败）分别等待重试，暂停原因分别写“对方忙超时/无法确认对方忙闲超时（CDP 异常）” |
-| `verify <ws> <tid>` | 验收闸门：查 DONE、表头、行数、主键唯一性；不过就出退回单。**v3**：顺带统计报告箱里属于本任务的进度报告。**v4**：只统计**本工作区**报告箱；DONE `status=blocked` → **v4.3** 起置独立状态 `blocked`（已阻塞待人工）、写 `tasks/<tid>_阻塞说明.md`、attempts 不变、不出退回单、返回 **5** |
-| `collect <ws> <tid>` | 验收通过后归档到 `shared/<tid>/`，记 sha256；**v4** 写 `验收摘要.md`；**v4.2** 非 UTF-8 源转成 UTF-8 归档；**v4.3** manifest 记 `source_encoding`（utf-8/utf-8-bom/gb18030/utf-16）+ `converted`，结果文件缺失给可读报错（M-1）；**v4.4** 先解码校验全部结果文件再建归档目录，编码识别不出直接拒绝归档（`rc=1` 可读报错、不建 `shared/<tid>/`，不再 raw-fallback）；manifest/摘要写入失败也给可读报错（M-1r）；**v4.5**：先读并过 `csv.reader` 解析校验（超长字段 M-5 也拦下），写到同盘暂存目录 `shared/.<tid>.staging.<pid>/`，锁内校验仍 passed 后 `os.replace` 原子改名为 `shared/<tid>/`（失败清暂存、不留半成品 M-6）；`shared/<tid>` 已存在而状态仍 passed → 报“归档失败：归档目录已存在…请手动清理” |
-| `compare <ws> <tidA> <tidB> --key … --value … --threshold N` | 双评比对，出分歧清单与报告 |
+| **`run <ws> [--tasks "T1,T2"] [--timeout 1800] [--interval 2] [--max-nudges 2] [--stuck-sec 300] [--auto-stop] [--no-newchat] [--idle-wait 300] [--resume] [--log 文件]`** | **v4 串行任务队列（仅 WorkBuddy）**：把工作区里未归档的 WorkBuddy 任务按任务号逐个跑——每个先 `newchat`（除非 `--no-newchat`）→ `push --live`（对方忙则等，最多 `--idle-wait` 秒）→ `escort`；rc=0 继续下一个；遇到 blocked(5)/催尽(4)/超时(2)/其他 → 队列暂停并返回该码。日志默认写 `<ws>\logs\run_<YYYYMMDD>.log`（同时打到控制台）。**v4.3**：默认队列自动跳过「已阻塞待人工」任务（`--tasks` 显式点名才重试）；每步进度写 `<ws>\logs\queue_state.json`（planned/done/skipped_blocked/pending/paused_at/pause_reason/rc）；`--resume` 从上次 pending 接着跑；忙等时只打一行等待提示，不再每轮刷整段敲门语。**v4.4**：计划前先 `_sync` 全部任务（blocked 后对方重写 DONE → 自动识别待验收；`--tasks` 点名也先刷状态）；已交卷待验收的任务不 `newchat`/不重推、直接 escort 验收归档；只剩 blocked / 空队列早退也写 `queue_state.json`，`--resume` 遇 blocked-only 返回 5；`--resume` 过滤不存在的 pending 会打印忽略了哪些。**v4.5**：进入队列先抢 `logs/run.lock`（活进程占锁 → 打印“已有另一个 run 在跑”返回 1；过期锁回收；退出释放）；Ctrl-C 中断 → `queue_state.json` 写 `rc=130`/`paused_at=当前任务`/`pause_reason="用户中断（Ctrl-C）"`，返回 130，`--resume` 续跑；默认队列跳过「已退回且 DONE 未重写」任务写 `skipped_returned`（只剩它们时返回 2；`--tasks` 点名只 escort 不重推）；push 遇 rc=3（真忙）/rc=8（查忙闲失败）分别等待重试，暂停原因分别写“对方忙超时/无法确认对方忙闲超时（CDP 异常）”；**v6.0 第二批**：单实例锁 `logs/escort_<tid>.lock`（pid+心跳，同 pid 可重入、死 pid 接管、活异 pid 拒绝 rc=1）；首轮观测无 editor 立即 rc=2+指引；退出打印摘要并追加 `<ws>/进度.md` |
+| `verify <ws> <tid>` | 验收闸门：查 DONE、按 kind 验收（csv：表头/行数/主键唯一；text/md：UTF-8、字节数 ≥ `--min-bytes`、非空行 ≥ `--min-rows`、必含全部 `--expect` 子串）；不过就出退回单；**v6.0 第二批** 通过时记录 `verified_digests`（产物名/字节数/sha256），支持 `--expect-sha256 <hex>` 或 `名=hex,...` 校验。**v3**：顺带统计报告箱里属于本任务的进度报告。**v4**：只统计**本工作区**报告箱；DONE `status=blocked` → **v4.3** 起置独立状态 `blocked`（已阻塞待人工）、写 `tasks/<tid>_阻塞说明.md`、attempts 不变、不出退回单、返回 **5** |
+| `collect <ws> <tid>` | 验收通过后归档到 `shared/<tid>/`，记 sha256；**v6.0 第二批（P1-2）** 归档前校验 `--expect-sha256`（失败拒绝归档）并比对 `verify` 记录的 `verified_digests`（不一致报期望/实际 sha 前 16 位、拒绝归档、状态保持 passed、可重验后再 collect；旧任务缺该字段只 WARN 放行）；text/md 产物只做 UTF-8 校验与 BOM 处理、不做 CSV 解析；**v4** 写 `验收摘要.md`；**v4.2** 非 UTF-8 源转成 UTF-8 归档；**v4.3** manifest 记 `source_encoding`（utf-8/utf-8-bom/gb18030/utf-16）+ `converted`，结果文件缺失给可读报错（M-1）；**v4.4** 先解码校验全部结果文件再建归档目录，编码识别不出直接拒绝归档（`rc=1` 可读报错、不建 `shared/<tid>/`，不再 raw-fallback）；manifest/摘要写入失败也给可读报错（M-1r）；**v4.5**：先读并过 `csv.reader` 解析校验（超长字段 M-5 也拦下），写到同盘暂存目录 `shared/.<tid>.staging.<pid>/`，锁内校验仍 passed 后 `os.replace` 原子改名为 `shared/<tid>/`（失败清暂存、不留半成品 M-6）；`shared/<tid>` 已存在而状态仍 passed → 报“归档失败：归档目录已存在…请手动清理” |
+| `compare <ws> <tidA> <tidB> --key … --value … --threshold N` | 双评比对，出分歧清单与报告（**v6.0 第二批**：仅支持 csv 产物，text/md 明确报错提示人工审阅） |
 | **`abort <ws> <tid> [--reason "…"]`** | **v2.1**：作废任务（状态=已作废，写 `tasks/<tid>_作废通知.md`；该任务此后不再验收、wait 立即返回） |
 | **`revise <ws> <tid> --brief 新说明.md [--title …] [--reason …] [--stop] [--live]`** | **v2.1 中途改目标一步到位**：旧任务作废 + 用新说明建新任务卡（卡首写【任务变更】、派工单首行写【任务变更·立即停手】）→ `--stop` 中断对方当前生成 → `--live` 再自动推送新派工单（含中断） |
 | `doctor` | 环境自检 |
 
-返回码约定：0 成功；1 验收不过/参数错/**v4.5 起 `run` 遇并发锁占用**；2 窗口没找到或等待/护航超时/**v4.5 起队列只剩已退回待返工**；3 超截止或 `push` 遇对方正忙**（v4.5 起只表示真忙）**拒发（确要硬发加 `--force`）；4 比对出达阈值分歧 / escort 催办次数用完仍无产物；**5（v4 新增，v4.3 起独立状态）**对方在 DONE 里报 `status=blocked`：任务置「已阻塞待人工」，escort/wait/run 不催返工、直接返回 5（`run` 队列暂停，下次默认跳过它；**v4.4** 全 blocked 早退会写 `queue_state.json` 且 `--resume` 如实返回 5）；**6（v4.1 新增）**`run` 里某个任务被作废/未归档（escort 返回 0 但任务状态不是 passed/collected）→ 不计完成、队列暂停；**8（v4.5 新增）**`push` 查对方忙闲失败（CDP 异常等）无法确认忙闲 → 拒发（`run` 继续等，暂停原因写“无法确认对方忙闲超时（CDP 异常）”）；**130（v4.5 新增）**`run` 被 Ctrl-C 中断（queue_state 已记 pending，`--resume` 可续跑）；**v4.3**：`wait --auto` 自动归档失败（如 outbox 被清）返回 2；**v4.4**：新交卷路径 verify/collect 抛 `DabError`/`OSError` 同样返回 2。
+返回码约定：0 成功；1 验收不过/参数错/**v4.5 起 `run` 遇并发锁占用**；2 窗口没找到或等待/护航超时/**v4.5 起队列只剩已退回待返工**；3 超截止或 `push` 遇对方正忙**（v4.5 起只表示真忙）**拒发（确要硬发加 `--force`）；4 比对出达阈值分歧 / escort 催办次数用完仍无产物；**5（v4 新增，v4.3 起独立状态）**对方在 DONE 里报 `status=blocked`：任务置「已阻塞待人工」，escort/wait/run 不催返工、直接返回 5（`run` 队列暂停，下次默认跳过它；**v4.4** 全 blocked 早退会写 `queue_state.json` 且 `--resume` 如实返回 5）；**6（v4.1 新增）**`run` 里某个任务被作废/未归档（escort 返回 0 但任务状态不是 passed/collected）→ 不计完成、队列暂停；**8（v4.5 新增）**`push` 查对方忙闲失败（CDP 异常等）无法确认忙闲 → 拒发（`run` 继续等，暂停原因写“无法确认对方忙闲超时（CDP 异常）”）；**130（v4.5 新增）**`run` 被 Ctrl-C 中断（queue_state 已记 pending，`--resume` 可续跑）；**v4.3**：`wait --auto` 自动归档失败（如 outbox 被清）返回 2；**v4.4**：新交卷路径 verify/collect 抛 `DabError`/`OSError` 同样返回 2。**v6.0 第二批**：`bridge.py status` / `wb_chat list` 页面非 ready 返回 rc=2（附恢复命令/指引）；`escort/wait_reply/ask` 首轮无 editor 返回 rc=2；`escort` 遇存活异 pid 锁返回 rc=1；`collect` 摘要不一致返回 rc=1（状态不变、可重验）。
 
 ### bridge.py（v1 保留 + v2 新增 + v3 新增）
 
@@ -149,21 +174,29 @@ python $dab compare $ws T20261227-001 T20261227-002 --key 密号 --value 得分 
 |---|---|
 | **`newchat [workbuddy]`** | **v3 任务专用会话**：点 WorkBuddy 侧栏“新建任务”，等到对话清空（frames=0）且输入框可用才返回（实测 0.8 秒；旧对话仍在侧栏“最近”里）。只支持 WorkBuddy |
 | **`reply [workbuddy]`** | **v3 读最后一条回复**：返回结构化信息（`ready` / `busy` / `id` / `status` / `title` / `time` / `text`）+ 干净正文（已剔除 Loomy，只接受 workbuddy） |
-| `status` | 看 WorkBuddy 通道在不在（不在会尝试带调试端口拉起；拉起失败进冷却） |
+| `status` | 看 WorkBuddy 通道在不在：**v6.0 第二批** 输出 `可用/不可用（stage=…）`；不可用时返回 rc=2 并给恢复命令（`home/loading/modal/page` → `python bridge.py newchat workbuddy` 等，`port` → `status --repair`/`guard`）；不再自动拉起（仅 `status --repair` 显式拉起） |
 | `send workbuddy "消息"` | 只发不等（其他 agent 名直接拒绝） |
 | `tail workbuddy [N]` | 读页面最近 N 字 |
 | `ping [workbuddy]` | 发"只回复收到"并等回复（通道体检；`both` 亦等同 workbuddy） |
 | **`stop workbuddy [--wait 15]`** | **v2.1 立即中断**：点页面上的“停止/停止生成”按钮，确认 busy 变 False 且文字不再变才返回（没在生成时返回“无需停止”） |
 | **`interrupt workbuddy "新消息" [--wait 15]`** | **v2.1**：先中断当前生成，确认停下后立刻发新消息（= stop + send） |
 | **`watch [--duration N] [--interval S] [--quiet Q] [--out 文件] [--ws <工作区>]... [--root <父目录>]`** | **v2 事件推送**，**v3 对 WorkBuddy 改为结构化签名**（最后一张卡片的 id/状态/标题/正文长度，侧栏历史/建议按钮的页面噪声不再触发假事件；`reply_done` 事件多带 `reply={id,status,title,text,time}`）。`--out` 同时落盘 jsonl；**v4.8** `--ws` 可重复/`--root` 自动发现 `<root>/*/报告箱`，不带参数仍盯全局旧箱。已剔除 Loomy：只监听 WorkBuddy（`--agents` 参数仅兼容保留） |
-| **`ask workbuddy "消息" [--timeout N]`** | **v2**：发完等到它回答完才返回；**v3 返回结构化正文**（不再把页面尾巴/历史混进来）；返回码 0 完成 / 2 超时 |
+| **`ask workbuddy "消息" [--timeout N]`** | **v2**：发完等到它回答完才返回；**v3 返回结构化正文**（不再把页面尾巴/历史混进来）；返回码 0 完成 / 2 超时；**v6.0 第二批**：首轮页面非 ready（无 editor 等）立即 rc=2 并给恢复指引 |
 | **`report <agent> "<内容>" [--task T…] [--pct 50] [--stage read\|parse\|write\|verify] [--ws <工作区>]`** | **v2**：手工/脚本往报告箱追加一条报告；**v4** 加 `--ws <工作区>` 写该工作区专属报告箱（任务卡第四节就是带 `--ws` 的命令）；**v4.8** 按已有报告箱 BOM（UTF-16 LE/BE 或 UTF-8/UTF-8 BOM）自动选编码追加，不写坏 UTF-16 箱。**推荐执行方一律优先用这条命令或直接追加文件，不依赖 serve** |
 | **`reports [N] [--ws <工作区>]`** | **v2**：看报告箱最近 N 条（N 限幅 1..1000）；**v4** 加 `--ws <工作区>` 只看该工作区的 |
 | **`serve [--port 18765] [--ws <工作区>]... [--root <父目录>]`** | **v2**：开本地 HTTP 报告口（`POST /report`、`GET /reports?n=`、`GET /health`），只监听 127.0.0.1；**v4.8 起**带 `ws` 的读写只允许落到 `--ws` / `--root` 接管的工作区（未接管返回 **403 + `hint`**；未带 `--ws/--root` 启动时控制台会醒目告警、`/health` 的 `ws_mode=legacy-global-only`）；不带 `ws` 仍读写全局旧箱；**HTTP 仅作可选** |
-| **`guard [--watch] [--interval 20] [--log 路径]`** | **v2 启动守护**：巡检 WorkBuddy 通道，掉线就带调试端口拉起（2026-12-30 修：加失败冷却，不再反复强杀；子进程隐藏窗口不弹黑框）；`--watch` 常驻，日志追加到 `guard.log` |
+| **`guard [--watch] [--interval 20] [--log 路径]`** | **v2 启动守护**：巡检 WorkBuddy 通道。**v6.0 第二批**：仅 `stage=port`（调试端口未开）才带端口拉起；`home/loading/modal/login/page` 等页面态只告警一次并给恢复指引，不杀进程不重拉；`--watch` 常驻，日志追加到 `guard.log` |
 | **`autostart install\|uninstall\|status`** | **v2 开机自启**：往「启动」文件夹写/删 `双智能体后台通道守护.cmd`（用 pythonw 无窗口跑 `guard --watch --interval 20`） |
 
 > 注：用沙箱里的 `python` 跑 `autostart install` 可能被 Windows 启动文件夹拒写（PermissionError）；请用真实 Python 全路径调用 `bridge.py autostart install`。
+
+### wb_chat.py（多会话防串话）
+
+| 命令 | 干什么 |
+|---|---|
+| `list [--json] [--tail N]` | 列出 WorkBuddy 会话；**v6.0 第二批** 首行输出 `STATE=<ready\|home\|loading\|modal\|login\|page\|offline>`；非 ready 返回 rc=2 并附 `DETAIL:` 与恢复指引（首页/加载/弹窗/登录）；`--json` 输出含 `state/ok/top/busy/last_title/count/items`；端口不可达时 `STATE=offline` rc=2 不 Traceback |
+| `switch <关键词>` | 切到指定会话（5.14.3 子元素 `_selected_` 选中态；多命中/不可见/遮挡拒点；切前打印 busy） |
+| `send --chat <关键词> "消息"` | 单连接直调原子闸发送（空关键词拒绝；错会话/忙/无输入框拒发） |
 
 ---
 
@@ -197,7 +230,8 @@ python bridge.py ping                   # 发"只回复收到"并等回复（通
 
 ```powershell
 cd "<技能目录>\scripts"
-pwsh -NoProfile -File .\run_all_tests.ps1   # 推荐：py_compile + 12 套件一键全跑
+pwsh -NoProfile -File .\run_all_tests.ps1   # 推荐：py_compile（含 version.py）+ 17 个离线套件一键全跑（不碰真机）
+pwsh -NoProfile -File .\run_all_tests.ps1 -Live   # 真机回归：只跑 tests\live\live_run.py（需独占 WorkBuddy 窗口，见操作手册 8.1）
 python tests\run_demo.py          # 端到端全流程演练（示例工作区 示例_双评\）
 python tests\test_edge.py         # 边界测试 12 项
 python tests\test_bridge_v2.py    # bridge v2 离线测试 16 项（用临时报告箱，不碰真实环境）
@@ -206,7 +240,13 @@ python tests\test_v3_offline.py      # v3 离线测试 36 项（结构化回复�
 python tests\test_v4_offline.py      # v4 离线测试 35 项（DONE 指纹、退回等待、blocked、报告隔离、进度播报、卡住检测、验收摘要、串行队列）
 python tests\test_v4_1_offline.py    # v4.1–v4.6 离线测试 76 项（审计 P0+P1 + 复审 N-1~N-4 + Gate1+2 + 状态锁/原子归档等）
 python tests\test_wb_chat_offline.py # wb_chat 多会话安全闸 14 项
-python tests\test_guard_fix.py       # 守护与 5.14.2 拉起修复 20 项（含 junction realpath）
+python tests\test_guard_fix.py       # 守护与 5.14.3 拉起修复 21 项（含默认不杀 + junction realpath）
+python tests\test_atomic_gate.py     # v6.0 会话归属原子闸 + switch 三缺陷 38 项
+python tests\test_dab_chat_model.py  # v6.0 dab --chat/--model/被切窗/模型落 state 25 项
+python tests\test_model_switch.py    # v6.0 P1-9 模型选择 42 项
+python tests\test_version_report.py  # v6.0 P1-4 版本收敛 + P1-8 报告口校验
+python tests\test_v6_batch2.py      # v6.0 第二批 P1-1/1-2/1-3/1-5/1-6/1-7 离线测试 81 项
+python tests\live\live_run.py      # 真机回归（默认跳过 @manual；需 LIVE_CHAT_KEYWORD 等，见操作手册 8.1）
 ```
 
 会用模拟智能体把「派单 → 干跑敲门 → 交卷 → 验收 → 归档 → 比对 → 失败退回 → 修好复验」全部跑通。`run_demo.py` 会重建 `示例_双评\`。
@@ -269,7 +309,7 @@ python bridge.py ask workbuddy "用一句话总结这段文字：……" --timeo
 ### 5.4 启动守护 `guard` + 开机自启 `autostart`
 
 - `python bridge.py guard`：巡检一次，WorkBuddy 掉线就拉起，打印 `[guard] workbuddy: 在线 …` 或 `[guard] workbuddy: 已拉起 …`（已剔除 Loomy，只巡 workbuddy 一个通道）。
-- **WorkBuddy 5.14.2+ 自动拉起说明（2026-12-30 真机实测）**：5.14.2 打包态会剥掉命令行 `--remote-debugging-port`，仅设 `WORKBUDDY_REMOTE_DEBUGGING_PORT` 也不生效；`_launch_env` 会自动同时注入 **`NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223`**，拉起后 9223 正常监听。自定义安装位置可用 `DAB_WORKBUDDY_EXE` 指定 exe。若 WorkBuddy 停在登录页，`status` 会报 `stage=login`，登录后自动恢复可用。
+- **WorkBuddy 5.14.3 自动拉起说明（5.14.3 实测）**：旧版打包态会剥掉命令行 `--remote-debugging-port`，仅设 `WORKBUDDY_REMOTE_DEBUGGING_PORT` 也不生效；`_launch_env` 会自动同时注入 **`NODE_ENV=development` + `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223`**，拉起后 9223 正常监听。**v6.0 起 `ensure_agent` 默认 `relaunch=False`**：仅 `bridge.py guard` 与 `bridge.py status --repair` 显式传入 `relaunch=True` 才会拉起，普通 `status`/`push --live`/`wb_chat` 不会杀进程重启。自定义安装位置可用 `DAB_WORKBUDDY_EXE` 指定 exe。若 WorkBuddy 停在登录页，`status` 会报 `stage=login`，登录后自动恢复可用。
 - 路径规范化：`bridge._norm_ws` 与 `dab.ws_root` 均用真实路径（解析 junction / 符号链接），因此 `C:\Users\…\DoubaoWork`（junction）与解析后的 `E:\…` 在报告箱匹配、HTTP `serve --ws` 接管校验中视为同一工作区，不会误报 403。
 - `python bridge.py guard --watch --interval 20`：常驻，每 20 秒巡一次，《双智能体协同\guard.log》只在状态变化时记一行（带时间戳）。
 - **已装开机自启**（2026-12-27）：`C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\双智能体后台通道守护.cmd`
@@ -671,7 +711,7 @@ WB 复核 `WB确认_v48.md` 结论：**P1-1、P1-2、P2-1~P2-6 全部闭合，�
 
 ### 8.15 守护修复：反复强杀 WorkBuddy + 弹控制台黑框（2026-12-30，用户报告）
 
-**现象**：本机命令行黑框每隔约 1 分钟闪一下，WorkBuddy 同时反复被重启。排查（进程采样 + `guard.log`）定位到常驻守护 `bridge.py guard --watch`：WorkBuddy 5.14.2 带 `--remote-debugging-port=9223` 启动后 9223 不监听 → `guard_once` 每 20 秒判掉线 → `ensure_agent` 强杀 WorkBuddy 全部进程再重拉 → 45 秒等不到端口 → 下一轮再杀，每轮约 65 秒。
+**现象**：本机命令行黑框每隔约 1 分钟闪一下，WorkBuddy 同时反复被重启。排查（进程采样 + `guard.log`）定位到常驻守护 `bridge.py guard --watch`：旧版 WorkBuddy 5.14.x 带 `--remote-debugging-port=9223` 启动后 9223 不监听 → `guard_once` 每 20 秒判掉线 → `ensure_agent` 强杀 WorkBuddy 全部进程再重拉 → 45 秒等不到端口 → 下一轮再杀，每轮约 65 秒。
 
 | 编号 | 缺陷 | 修法 | 验证 |
 |---|---|---|---|
@@ -679,9 +719,26 @@ WB 复核 `WB确认_v48.md` 结论：**P1-1、P1-2、P2-1~P2-6 全部闭合，�
 | GF-2 | `ensure_agent` 拉起失败无退避：guard 每轮无条件重杀重拉，形成死循环 | 失败冷却 `_RELAUNCH_BLOCK`：workbuddy 300s 起指数退避（上限 1800s）；连续 3 次失败转 6 小时长暂停并提示人工检查版本是否支持调试端口；冷却期内直接返回「冷却中」不杀不拉；页面在线（含 `guard_once`/`ensure_agent`）即清零（原 loomy 120s 项随剔除 Loomy 一并移除） | `test_guard_fix.py` B1~B5、C1~C2、D1、E1、G1 |
 | GF-3 | `_launch` 的 `Popen` 未隐藏窗口、未关 stdin | 增加 `stdin=DEVNULL`、`close_fds=True`、`_hidden_kwargs()` | py_compile + 回归 |
 
-**处置记录**：当天以用户确认停掉了本机守护进程并改名启动项（`.cmd.bak`）；旧聊天目录副本 `chats\2026-12-27\new-chat\双智能体协同\bridge.py` 同步同版修复（原文件留 `.bak`）。**遗留**：WorkBuddy 5.14.2 带 `--remote-debugging-port=9223` 仍不监听，属 WorkBuddy 侧兼容问题，与本工具无关；恢复守护前需先确认 9223 能开。
+**处置记录**：当天以用户确认停掉了本机守护进程并改名启动项（`.cmd.bak`）；旧聊天目录副本 `chats\2026-12-27\new-chat\双智能体协同\bridge.py` 同步同版修复（原文件留 `.bak`）。**遗留**：旧版 WorkBuddy 5.14.x 带 `--remote-debugging-port=9223` 仍不监听，属 WorkBuddy 侧兼容问题，与本工具无关；恢复守护前需先确认 9223 能开。
 
 **测试**：新增 `tests\test_guard_fix.py`（离线打桩，16 项），`run_all_tests.ps1` 套件 11 → 12 个，全绿。
+
+### 8.16 v6.0 第二批（2027-01-02）：页面状态机 + 通用产物 + escort 锁 + 实时看板 + 文档分层 + 真机分层
+
+只动工作副本（正式目录、`_backup`、讨论工作区输入文件未改），未执行任何真实 WorkBuddy 窗口写操作（仅 9223 只读 DOM 采样）。
+
+| 方案项 | 改动 | 关键行为 | 离线验证 |
+|---|---|---|---|
+| P1-1 | `bridge.py` / `wb_chat.py` / `dab.py` push | 新增 `CHECK_JS` 单次 evaluate + `_classify_page` 纯函数 + `page_state`/`open_page`；`check()` 归 `ready/home/loading/modal/login/page/port/unknown`；`status` 不可用 rc=2 + 恢复命令（`newchat workbuddy` 等）；`ensure_agent` 就绪看 `check().ok`；`guard` 仅 `port` 拉起、其余告警一次+指引；`wait_reply/ask/escort` 首轮无 editor 立即 rc=2+指引；`push` 按 stage 提示；`wb_chat list` `STATE=…`/非 ready rc=2/`--json.state` | `test_v6_batch2.py` A 段 25 项 |
+| P1-2 | `dab.py` send/verify/collect/compare/模板 | `--out-kind csv\|text\|md`、`--min-bytes`、`--expect`（多次）；`--columns/--key` 仅 csv 必填；`CARD_TMPL` 占位 `{kind_block}{kind_summary}{rows_label}`、第一节内联路径/口径、第三节豁免专属报告箱（保留原断言句）；verify 按 kind 校验并写 `verified_digests`；collect 比对摘要（不一致拒绝、报期望/实际 sha 前 16 位、状态仍 passed、重验覆盖；旧任务缺字段 WARN 放行）、`--expect-sha256`；compare 非 csv 报错 | B 段 19 项（含篡改/还原/重验/旧任务） |
+| P1-3 | `dab.py` | `logs/escort_<tid>.lock`（pid+ts+heartbeat，原子写）；同 pid 深度重入、死 pid 接管、活异 pid 拒绝（含 `cmd_escort` rc=1）、心跳刷新、退出/异常 finally 释放 | C 段 9 项 |
+| P1-5 | `dab.py board` + escort 摘要 | `board <ws>`（位置参数或 `--ws`）只读 state+文件即时合成，不新增状态文件、不连 CDP；停滞（默认 180s，可 `--stale-sec`）标 `[红] ⚠` 并给建议；`--json` 字段齐全；escort 退出打印摘要并追加 `ws/进度.md` | D 段 7 项 |
+| P1-6 | `SKILL.md` / `references/操作手册.md` | SKILL 正文 8126 字节 ≤ 8KB：决策表、五步、防停工铁律、ABORT_WRONG_CHAT、返回码、状态机命令；细节下沉操作手册（目录树/命令表/通用产物/返回码/状态机/真机 8.1） | E 段 4 项 + `test_version_report.py` |
+| P1-7 | `tests/live/live_run.py` / `run_all_tests.ps1` / `test_v6_batch2.py` | 真机用例独立 `tests\live\`，仅 `run_all_tests.ps1 -Live` 运行（默认离线 17 套件不碰真机）；含 `@manual`、`LIVE_CHAT_KEYWORD`/`LIVE_WRONG_KEYWORD`、结果 `logs/live_<date>.json/.log`；离线补测覆盖状态机/list 非 ready/各 kind 验收/摘要篡改/board/escort 锁 | F 段 6 项 |
+
+**离线回归**：`test_v6_batch2.py` 81/81，旧 16 套件全绿，`run_all_tests.ps1` 默认模式全绿（详见交付清单 C99 汇总）。
+
+**真机准备**（`-Live`，操作手册 8.1）：独占 WorkBuddy 窗口时间窗；建议先 `newchat` 开专用会话；发 `LIVE_CHAT_KEYWORD` 做原子闸自检（忙时拒发）、`LIVE_WRONG_KEYWORD` 验 `ABORT_WRONG_CHAT`；首页/弹窗等不可自动制造的态标 `@manual`，需加 `--include-manual` 由人配合。
 
 ---
 
@@ -690,3 +747,46 @@ WB 复核 `WB确认_v48.md` 结论：**P1-1、P1-2、P2-1~P2-6 全部闭合，�
 - CDP 只监听 127.0.0.1，报告口也只用 `127.0.0.1:18765`；任何本机进程都能访问，不用时请关掉对应进程/端口。
 - `guard` 对 WorkBuddy 掉线时会**先杀旧进程再拉起**（单实例锁），正在跑的任务会被打断——只在通道掉线时用；拉起失败后按 300s→600s→6 小时退避，不会连续反复强杀。
 - 报告箱和 HTTP 口只收文本，不做权限校验，别把端口映射到外网。
+
+---
+
+## 十、v6.1.0：双向消息箱（check / say / ask / inbox / answer / notify，2027-01-02）
+
+方案：`双智能体_v6.1_双向协同升级方案_v2`（消息层先升级，唤醒留后续）。实现：新增 `scripts\msgbox.py`（仅标准库）+ `dab.py` 六个子命令 + 既有命令衔接；不动正式目录、不建定时任务、不操作真实 WorkBuddy 窗口。
+
+### 10.1 消息箱文件（`$ws\消息箱\`）
+
+| 文件 | 写者 | 内容 |
+|---|---|---|
+| `to_workbuddy.jsonl` | 豆包单写者 | `assign/answer/stop/close/note/receipt` |
+| `to_doubao.jsonl` | WorkBuddy 单写者 | `ask/blocked/risk/done/note/ping/timeout/receipt` |
+| `cursors/doubao.json`、`cursors/workbuddy.json` | 各自读取方 | `{"offset":int,"last_id":"","updated":ts}`（offset 只对活动文件） |
+| `URGENT` | WorkBuddy 追加写 | 每行 `{"msg_id","task","type","ts"}`（ask/blocked/urgency=urgent；不覆盖） |
+| `.lock` | 短锁 | msvcrt/fcntl；持锁只做单行追加+flush / 游标原子替换 |
+| `*.jsonl.1` | 轮转备份 | 活动文件 >5000 行或 >30 天时改名（audit `rotate`） |
+
+- 消息 schema=1：`schema/id/ts/from/to/task/type/reply_to/text/urgency(options: info|normal|urgent)/options/default/deadline/meta`；单行 ≤2KB（超长 `text` 截断并记 audit `truncated`）。
+- id 全局唯一 `<WB|DB>-<tid>-<毫秒十六进制><4位随机hex>`；**同 id 幂等**（重复忽略 + audit `duplicate`）。
+- 状态不放消息体：`answer/timeout/close/receipt` 均为新行（`reply_to`），读取端折叠 `pending/acked/answered/closed/timeout/receipt`。
+- 日志：`$ws\logs\msg_audit.jsonl`（`send/urgent/duplicate/truncated/receipt/timeout/cross_task_reject/late_answer/ask_limit_exceeded/ask_write_failed/rotate/cursor_reset/allow_other_task/...`）。
+- 游标损坏/越界/不在行边界 → 归零重放按 id 去重 + audit `cursor_reset`（`corrupt`/`offset_overflow`/`offset_not_boundary`）；轮转后先读 `.1` 再读活动文件，`reply_to` 跨文件匹配仍生效。
+
+### 10.2 新命令（dab.py）
+
+| 命令 | 要点 |
+|---|---|
+| `check <ws> [--task T] [--json] [--ack] [--allow-other-task]` | WorkBuddy 查收 `to_workbuddy` 未读；默认只读；`--ack` 写 receipt 并推进 workbuddy 游标；旧工作区无箱返回空 rc=0 且不建目录 |
+| `say <ws> --task T --type risk\|blocked\|done\|note\|ping --text "…" [--urgency …]` | WorkBuddy 写 `to_doubao`；写失败 rc=2 |
+| `ask <ws> --task T --text "…" [--default "<值>\|continue\|blocked"] [--options "A\|B"] [--timeout 90] [--on-timeout continue\|blocked] [--urgency …]` | 阻塞等答；stdout 仅 JSON `{ask_id,answered,used_default,answer_text}`；rc=0 已答/按默认继续、rc=3 超时阻塞（写 blocked DONE + timeout 行）、rc=1 参数/限额（每任务 5 次，`--timeout` 硬上限 600s）；写失败自动按 default continue（`ask_write_failed`）；多条 answer 只认第一条；迟到 answer 记 `late_answer` |
+| `inbox <ws> [--task T] [--unread] [--new] [--summary] [--json] [--ack] [--allow-other-task] [--watch] [--timeout 240] [--interval 2]` | 豆包收件箱；默认只读不推进；`--ack` 才写 receipt 并推进豆包游标；`--watch` rc=0 有新事件 / rc=2 超时 / rc=1 错误 |
+| `answer <ws> <msg_id> "答复" [--task T] [--allow-other-task] [--live] [--chat …] [--allow-any-chat] [--chat-strict]` | 追加 answer 并推进豆包游标；重复答 rc=1；`--live` 失败不回滚“文件已答”（rc=3 切窗/缺 chat、2 其他失败） |
+| `notify <ws> --task T --type stop\|note\|close --text "…" [--reply-to ID] [--live] [--chat …]` | 写 `to_workbuddy`；`assign` 只由 `send`/`push --live` 成功自动记账；`close` 省略 `--reply-to` 自动挂最新未关闭 ask |
+
+- `--live` 统一：优先 state 中任务 `chat` → 显式 `--chat` → 空 rc=3（仅 `--allow-any-chat` 放行并 WARNING）；沿用 `--chat-strict`；前缀 `[M-<id>][task <tid>][from doubao]`；经 `_bridge_send` 原子闸 fail-closed。
+- 衔接：`send`/`push --live` 成功自动记 `assign`（同任务去重，`assign_exists`）；`abort/revise` 记 `stop`；`board` 增只读提示行 + `--json.msgbox`；`escort --inbox` 增 `[inbox]` 提示行（只读）；`wait` 超时前提示待回 ask（不改 rc）；`report.jsonl`/DONE/verify/collect/原子闸/`dab.py ack` 保持。
+- 错 task：`inbox/check --task` 与 `answer --task` 不符即拒收/拒答并记 `cross_task_reject`；`--allow-other-task` 仅 inbox/check/answer 支持且必记 `allow_other_task`。
+
+### 10.3 版本与测试
+
+- `version.py` → `6.1.0`；`SKILL.md`（≤8KB）增消息箱入口；`references\操作手册.md` 增第十节；`run_all_tests.ps1` 编译含 `msgbox.py`，离线套件 17→18（新增 `tests\test_v6_1_offline.py`，A–J 十段覆盖方案 v2 §7 验收 8 条 + 衔接/版本/文档/`v6.0.1` 预检语义）。
+- 手测：`python -X utf8 scripts\tests\test_v6_1_offline.py`（全离线、打桩 `_bridge_send`，不碰真实窗口）。
