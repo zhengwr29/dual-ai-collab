@@ -7,5 +7,5 @@ guard.log
 *.lock
 
 # 本地一次性调试/发信脚本与消息草稿（不随技能发布）
-/dual-ai-collab/scripts/_*.py
-/dual-ai-collab/scripts/_*.txt
+/dual-ai-collab-doubao-lead/scripts/_*.py
+/dual-ai-collab-doubao-lead/scripts/_*.txt
