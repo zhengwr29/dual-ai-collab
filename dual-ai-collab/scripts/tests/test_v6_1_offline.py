@@ -284,8 +284,8 @@ def test_c_check_inbox(tmp: Path):
           and not (ws / "消息箱" / "cursors" / "doubao.json").exists()
           and len(m_receipts_wb) == 0, out[:300])
     rc, out = T.run("inbox", ws, "--summary")
-    check("C5 inbox --summary 摘要行（未读/待回 ask/未回执/URGENT）",
-          rc == 0 and "待回 ask" in out and "URGENT 1" in out and "未回执 1" in out, out)
+    check("C5 inbox --summary 摘要行（未读/待回 ask/未回执/URGENT 累计/待处理）",
+          rc == 0 and "待回 ask" in out and "URGENT 累计 1（待处理 1）" in out and "未回执 1" in out, out)
     rc, out = T.run("inbox", ws, "--ack")
     m_receipts = [m for m in msgbox.all_msgs(ws, "to_workbuddy") if m.get("type") == "receipt" and m.get("from") == "doubao"]
     cur_d = json.loads((ws / "消息箱" / "cursors" / "doubao.json").read_text(encoding="utf-8"))
@@ -813,16 +813,16 @@ def test_i_hooks_board_wait_escort(tmp: Path):
 
 # =========================================================================== J
 def test_j_version_docs_ps1(tmp: Path):
-    print("J. 版本 6.1.0 / 文档 / run_all_tests.ps1 / v6.0.1 预检语义")
-    check("J1 version.py：__version__=6.1.0，VERSION_LINE 含 v6.1.0",
-          version.__version__ == "6.1.0" and "v6.1.0" in version.VERSION_LINE, version.VERSION_LINE)
+    print("J. 版本 6.1.1 / 文档 / run_all_tests.ps1 / v6.0.1 预检语义")
+    check("J1 version.py：__version__=6.1.1，VERSION_LINE 含 v6.1.1",
+          version.__version__ == "6.1.1" and "v6.1.1" in version.VERSION_LINE, version.VERSION_LINE)
     outs = {}
     for nm in ("dab.py", "bridge.py", "wb_chat.py"):
         r = subprocess.run([sys.executable, str(BASE / nm), "--version"], capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
         outs[nm] = (r.returncode, (r.stdout or "") + (r.stderr or ""))
-    check("J2 dab/bridge/wb_chat --version 输出一致（v6.1.0）",
-          all(rc == 0 and "v6.1.0" in o for rc, o in outs.values()), str(outs))
+    check("J2 dab/bridge/wb_chat --version 输出一致（v6.1.1）",
+          all(rc == 0 and "v6.1.1" in o for rc, o in outs.values()), str(outs))
 
     r = subprocess.run([sys.executable, str(BASE / "dab.py"), "--help"], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
@@ -840,7 +840,7 @@ def test_j_version_docs_ps1(tmp: Path):
     manual = (SKILL_DIR / "references" / "操作手册.md").read_text(encoding="utf-8")
     readme = (BASE / "README.md").read_text(encoding="utf-8")
     for nm, txt in (("操作手册", manual), ("scripts/README", readme)):
-        miss = [k for k in ("6.1.0", "消息箱", "check", "say", "ask", "answer", "inbox", "notify",
+        miss = [k for k in ("6.1.1", "消息箱", "check", "say", "ask", "answer", "inbox", "notify",
                             "URGENT", "msg_audit") if k not in txt]
         check(f"J5 {nm} 写入 v6.1 消息箱命令与协议关键词，无旧版本残留",
               not miss and "v4.10" not in txt and "5.14.2" not in txt, f"missing={miss}")
@@ -860,6 +860,380 @@ def test_j_version_docs_ps1(tmp: Path):
           msgbox.SCHEMA == 1 and msgbox.ASK_LIMIT_PER_TASK == 5 and msgbox.LIVE_PREFIX == "[M-{mid}][task {task}][from {frm}]")
 
 
+# =========================================================================== K
+def test_k_v611_fixes(tmp: Path):
+    print("K. v6.1.1 会签修复回归（D1–D8 / S1–S5）")
+
+    # K1 长字段不产坏 JSON / id、reply_to fail-fast / task 截断
+    ws = tmp / "ws_k1"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "长字段", chat="")
+    m = msgbox.make_msg("workbuddy", tid, "ask", "正文" * 1500,
+                        options=["选项" * 100, "乙" * 500] * 10,
+                        default="默认" * 150, meta={"big": "x" * 4000})
+    res = msgbox.append(ws, m)
+    p_db = msgbox.file_path(ws, "to_doubao")
+    line = [ln for ln in p_db.read_text(encoding="utf-8").splitlines() if ln.strip()][-1]
+    try:
+        obj = json.loads(line)
+        ok_json = isinstance(obj, dict)
+    except Exception:  # noqa: BLE001
+        obj, ok_json = {}, False
+    check("K1 超长非文本字段：单行 ≤2048B、仍是合法 JSON、meta/options 清空、default≤100、text 以…结尾",
+          ok_json and len(line.encode("utf-8")) <= 2048 and res.get("truncated") is True
+          and obj.get("options") == [] and obj.get("meta") == {}
+          and len(obj.get("default", "")) <= 100 and str(obj.get("text", "")).endswith("…")
+          and any(a.get("event") == "truncated" and a.get("msg_id") == obj.get("id") for a in audits(ws)),
+          f"ok_json={ok_json} bytes={len(line.encode('utf-8'))} trunc={res.get('truncated')} "
+          f"opts={len(obj.get('options') or [])} meta={len(obj.get('meta') or {})}")
+    before_n = len(p_db.read_text(encoding="utf-8").splitlines())
+    bad = msgbox.make_msg("workbuddy", tid, "note", "id 太长")
+    bad["id"] = "X" * 257
+    err_id = ""
+    try:
+        msgbox.append(ws, bad)
+    except ValueError as e:
+        err_id = str(e)
+    bad2 = msgbox.make_msg("doubao", tid, "answer", "回复", reply_to="Y" * 257)
+    err_rt = ""
+    try:
+        msgbox.append(ws, bad2)
+    except ValueError as e:
+        err_rt = str(e)
+    after_n = len(p_db.read_text(encoding="utf-8").splitlines())
+    check("K2 id/reply_to 超 256 字节：fail-fast ValueError（中文说明）且不落盘",
+          "256" in err_id and "256" in err_rt and before_n == after_n, f"{err_id} | {err_rt} {before_n}->{after_n}")
+    long_task = "T" * 200
+    res_t = msgbox.append(ws, msgbox.make_msg("workbuddy", long_task, "note", "任务号超长"))
+    tm = res_t["msg"]
+    check("K3 task 超 120 字符：截断到 120 并标 truncated，落盘合法",
+          len(tm.get("task", "")) == 120 and tm.get("task", "").endswith("…") and res_t.get("truncated") is True
+          and any(a.get("event") == "truncated" and a.get("msg_id") == tm.get("id") for a in audits(ws)),
+          f"len={len(tm.get('task', ''))}")
+    rc_l, out_l = T.run("say", ws, "--task", tid, "--type", "note", "--text", "长" * 3000)
+    line_l = [ln for ln in p_db.read_text(encoding="utf-8").splitlines() if ln.strip()][-1]
+    try:
+        obj_l = json.loads(line_l)
+        ok_l = isinstance(obj_l, dict)
+    except Exception:  # noqa: BLE001
+        obj_l, ok_l = {}, False
+    check("K4 CLI 超长正文（3000 汉字）：落盘仍是合法 JSON、单行 ≤2048B、以…结尾",
+          rc_l == 0 and ok_l and len(line_l.encode("utf-8")) <= 2048 and obj_l.get("text", "").endswith("…"),
+          f"rc={rc_l} bytes={len(line_l.encode('utf-8'))} json={ok_l} out={out_l[:120]}")
+
+    # K5 D1：超时 ask 视为已消费（continue / blocked），游标可越过；blocked_by WARNING
+    ws = tmp / "ws_k2"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "超时ask", chat="")
+    rc_a, _ = T.run("ask", ws, "--task", tid, "--text", "超时继续题", "--default", "continue", "--timeout", "0.2")
+    rc_u, out_u = T.run("inbox", ws, "--unread", "--json")
+    rc_ack, out_ack = T.run("inbox", ws, "--ack", "--json")
+    ja = json.loads(out_ack)
+    cur_off = (ja.get("cursor") or {}).get("offset", 0)
+    check("K5 超时 ask（continue）：inbox --unread 不再列它，--ack 后豆包游标越过（不再卡死）",
+          rc_a == 0 and rc_u == 0 and json.loads(out_u).get("count") == 0 and rc_ack == 0 and cur_off > 0
+          and any(a.get("event") == "timeout" and a.get("msg_id") for a in audits(ws)),
+          f"rc_a={rc_a} unread={out_u[:160]} off={cur_off}")
+    tid_b, _, _, _ = send_task(ws, tmp, "阻塞ask", chat="")
+    rc_b, out_b = T.run("ask", ws, "--task", tid_b, "--text", "超时阻塞题", "--on-timeout", "blocked", "--timeout", "0.2")
+    rc_u2, out_u2 = T.run("inbox", ws, "--unread", "--json")
+    check("K6 超时 ask（blocked）：ask rc=3 且 inbox --unread 不再列它",
+          rc_b == 3 and rc_u2 == 0 and json.loads(out_u2).get("count") == 0, f"rc_b={rc_b} unread={out_u2[:200]}")
+
+    ws = tmp / "ws_k2b"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "挡游标", chat="")
+    m_other = msgbox.make_msg("workbuddy", "T-OTHER-999", "note", "别的任务挡着")
+    m_own = msgbox.make_msg("workbuddy", tid, "note", "本任务消息")
+    msgbox.append(ws, m_other)
+    msgbox.append(ws, m_own)
+    rc_s, out_s = T.run("inbox", ws, "--task", tid, "--ack")
+    cur_d = json.loads((ws / "消息箱" / "cursors" / "doubao.json").read_text(encoding="utf-8"))
+    check("K7 inbox --ack 游标未前进且被别任务消息挡住：仍 rc=0 但打 WARNING（含 blocked_by）",
+          rc_s == 0 and "WARNING" in out_s and "游标未前进" in out_s and m_other["id"] in out_s and cur_d.get("offset") == 0,
+          out_s[-500:])
+    T.run("inbox", ws, "--ack")
+    cur_d2 = json.loads((ws / "消息箱" / "cursors" / "doubao.json").read_text(encoding="utf-8"))
+    check("K8 再跑全量 inbox --ack 后游标正常前进", cur_d2.get("offset", 0) > 0, str(cur_d2))
+
+    # K9 D3：last_id 校验 / write_cursor 防呆 / reset_reason 回传
+    ws = tmp / "ws_k3"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "last_id", chat="")
+    mm1 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "甲"))["msg"]
+    mm2 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "乙"))["msg"]
+    p_db = msgbox.file_path(ws, "to_doubao")
+    raw = p_db.read_bytes()
+    off1 = raw.find(b"\n") + 1
+    cur_p = ws / "消息箱" / "cursors" / "doubao.json"
+    cur_p.write_text(json.dumps({"offset": off1, "last_id": "WRONG-ID", "updated": ""}), encoding="utf-8")
+    ms, cur, reset, reason = msgbox.read_new_ex(ws, "doubao")
+    check("K9 游标 last_id 不一致：归零重放（从 0 读全量）、reset_reason=last_id_mismatch + audit",
+          reset is True and reason == "last_id_mismatch" and len(ms) == 2 and cur.get("offset") == 0
+          and any(a.get("event") == "cursor_reset" and a.get("reason") == "last_id_mismatch" for a in audits(ws)),
+          f"reset={reset} reason={reason} n={len(ms)}")
+    cur_p.write_text(json.dumps({"offset": off1, "last_id": "", "updated": ""}), encoding="utf-8")
+    ms2, cur2, reset2, reason2 = msgbox.read_new_ex(ws, "doubao")
+    check("K10 游标 offset>0 但 last_id 为空：last_id_missing 归零重放",
+          reset2 is True and reason2 == "last_id_missing" and len(ms2) == 2, f"{reset2} {reason2} n={len(ms2)}")
+    wd = msgbox.write_cursor(ws, "doubao", off1, "")
+    check("K11 write_cursor(offset>0, last_id='') 强制归零并记 audit",
+          wd.get("offset") == 0 and wd.get("last_id") == ""
+          and any(a.get("event") == "cursor_reset" and a.get("reason") == "last_id_missing" and a.get("agent") == "doubao"
+                  for a in audits(ws)), str(wd))
+    msgbox.write_cursor(ws, "doubao", off1, mm1["id"])
+    ms3, cur3, reset3, reason3 = msgbox.read_new_ex(ws, "doubao")
+    check("K12 游标 offset+last_id 匹配：只返回其后新消息（乙），不重置",
+          reset3 is False and reason3 == "" and len(ms3) == 1 and ms3[0].get("id") == mm2["id"], f"{reset3} {reason3} {len(ms3)}")
+    cur_p.write_text(json.dumps({"offset": off1, "last_id": "WRONG-ID", "updated": ""}), encoding="utf-8")
+    rc_j, out_j = T.run("inbox", ws, "--new", "--json")
+    jj = json.loads(out_j)
+    check("K13 inbox --new --json 回传 reset/reset_reason（last_id_mismatch）",
+          rc_j == 0 and jj.get("reset") is True and jj.get("reset_reason") == "last_id_mismatch" and jj.get("count") == 2,
+          f"rc={rc_j} reset={jj.get('reset')} reason={jj.get('reset_reason')} count={jj.get('count')}")
+    cur_p.write_text(json.dumps({"offset": off1, "last_id": "WRONG-ID", "updated": ""}), encoding="utf-8")
+    rc_t, out_t = T.run("inbox", ws, "--new")
+    check("K14 inbox --new 文本输出 reset_reason", rc_t == 0 and "游标已重置（last_id_mismatch）" in out_t, out_t[:240])
+
+    # K15 D4：answer 只能答 ask；close 后拒答；先答后关合法；状态 fold close 优先
+    ws = tmp / "ws_k4"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "答复语义", chat="")
+    note = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "不是问句"))["msg"]
+    rc_na, out_na = T.run("answer", ws, note["id"], "乱答")
+    check("K15 answer 非 ask 目标：rc=1 拒答 + audit answer_reject(reason=not_ask)，不追加 answer",
+          rc_na == 1 and "仅可答复 ask" in out_na
+          and any(a.get("event") == "answer_reject" and a.get("reason") == "not_ask" and a.get("msg_id") == note["id"] for a in audits(ws))
+          and not any(x.get("type") == "answer" and x.get("reply_to") == note["id"] for x in msgbox.all_msgs(ws, "to_workbuddy")),
+          f"rc={rc_na} {out_na[:160]}")
+    a2 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "ask", "先答后关", default="continue"))["msg"]
+    rc_an, out_an = T.run("answer", ws, a2["id"], "先给答复")
+    rc_cl, out_cl = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "答完再关", "--reply-to", a2["id"])
+    idx4 = msgbox.build_index(ws)
+    check("K16 先答后关合法；同时有 answer 与 close 时状态折叠为 closed（close 优先）",
+          rc_an == 0 and rc_cl == 0 and msgbox.derive_status(a2, idx4["replies"]) == "closed", f"{rc_an} {rc_cl} {out_cl[:160]}")
+    rc_ac, out_ac = T.run("answer", ws, a2["id"], "关了再答")
+    check("K17 已 close 的 ask 再 answer：rc=1 拒答 + audit answer_after_close",
+          rc_ac == 1 and "已关闭" in out_ac
+          and any(a.get("event") == "answer_after_close" and a.get("msg_id") == a2["id"] for a in audits(ws)),
+          f"rc={rc_ac} {out_ac[:160]}")
+
+    ws = tmp / "ws_k4c"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "等关闭", chat="")
+    p = popen_dab("ask", ws, "--task", tid, "--text", "等关闭的提问", "--default", "continue", "--timeout", "10")
+    ask_c = wait_ask(ws, tid, timeout=5)
+    t0c = time.time()
+    rc_close_c, out_close_c = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "豆包关闭", "--reply-to", (ask_c or {}).get("id", ""))
+    o, e = p.communicate(timeout=15)
+    elapsed = time.time() - t0c
+    try:
+        jc = json.loads(o)
+    except Exception:  # noqa: BLE001
+        jc = {}
+    check("K18 ask 等待中遇 close：优先按关闭结束（rc=0，JSON closed=true，不等满超时）",
+          bool(ask_c) and rc_close_c == 0 and p.returncode == 0 and jc.get("closed") is True and elapsed < 6.0,
+          f"rc={p.returncode} json={jc} elapsed={elapsed:.2f}s err={e[:120]}")
+
+    # K19 D5：receipt/answer 业务唯一性（锁内）+ 并发去重
+    ws = tmp / "ws_k5"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "唯一性", chat="")
+    n5 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "待回执"))["msg"]
+    r1 = msgbox.append(ws, msgbox.make_msg("doubao", tid, "receipt", "已读1", reply_to=n5["id"], urgency="info"))
+    r2 = msgbox.append(ws, msgbox.make_msg("doubao", tid, "receipt", "已读2", reply_to=n5["id"], urgency="info"))
+    check("K19 同 reply_to 第二条 receipt：append 判重（duplicate=True，不落盘，返回已有消息）+ audit unique_reply",
+          r1.get("duplicate") is False and r2.get("duplicate") is True and r2["msg"]["id"] == r1["msg"]["id"]
+          and len([x for x in msgbox.all_msgs(ws, "to_workbuddy") if x.get("type") == "receipt" and x.get("reply_to") == n5["id"]]) == 1
+          and any(a.get("event") == "unique_reply" and a.get("type") == "receipt" for a in audits(ws)),
+          f"{r1.get('duplicate')} {r2.get('duplicate')}")
+    wr = msgbox.write_receipt(ws, "doubao", n5)
+    check("K20 write_receipt 已有 receipt 时返回 None（不新增）", wr is None, str(wr))
+
+    n6 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "并发回执"))["msg"]
+    pa = popen_dab("inbox", ws, "--ack")
+    pb = popen_dab("inbox", ws, "--ack")
+    oa, ea = pa.communicate(timeout=20)
+    ob, eb = pb.communicate(timeout=20)
+    cnt_rcpt = len([x for x in msgbox.all_msgs(ws, "to_workbuddy")
+                    if x.get("type") == "receipt" and x.get("reply_to") == n6["id"] and x.get("from") == "doubao"])
+    check("K21 两个 inbox --ack 并发：不产生重复 receipt（同一 reply_to 仅 1 条），两者均不崩",
+          pa.returncode == 0 and pb.returncode == 0 and cnt_rcpt == 1
+          and "Traceback" not in (oa + ea + ob + eb), f"rc={pa.returncode},{pb.returncode} cnt={cnt_rcpt}")
+
+    a5 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "ask", "并发作答", default="continue"))["msg"]
+    p1 = popen_dab("answer", ws, a5["id"], "并发答案一")
+    p2 = popen_dab("answer", ws, a5["id"], "并发答案二")
+    o1, e1 = p1.communicate(timeout=20)
+    o2, e2 = p2.communicate(timeout=20)
+    ans_cnt = len([x for x in msgbox.all_msgs(ws, "to_workbuddy") if x.get("type") == "answer" and x.get("reply_to") == a5["id"]])
+    check("K22 两个 answer 并发：仅 1 条 answer 落盘，另一个 rc=1（不重复追加）",
+          sorted([p1.returncode, p2.returncode]) == [0, 1] and ans_cnt == 1 and "Traceback" not in (o1 + e1 + o2 + e2),
+          f"rc={p1.returncode},{p2.returncode} cnt={ans_cnt} {o1[:100]} | {o2[:100]}")
+
+    # K23 D6：inbox --new --task 过滤不改游标 + cross audit + --ack 提示
+    ws = tmp / "ws_k6"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "甲任务", chat="")
+    tid_b, _, _, _ = send_task(ws, tmp, "乙任务", chat="")
+    ma = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "甲的消息"))["msg"]
+    mb = msgbox.append(ws, msgbox.make_msg("workbuddy", tid_b, "note", "乙的消息"))["msg"]
+    rc_nf, out_nf = T.run("inbox", ws, "--new", "--task", tid_b, "--json")
+    jnf = json.loads(out_nf)
+    check("K23 inbox --new --task 只展示本任务消息；他任务记 cross_task_reject(cmd=inbox-new)；不推进游标（不建游标文件）",
+          rc_nf == 0 and jnf.get("count") == 1 and jnf["messages"][0]["id"] == mb["id"]
+          and any(a.get("event") == "cross_task_reject" and a.get("cmd") == "inbox-new" and a.get("msg_id") == ma["id"] for a in audits(ws))
+          and not (ws / "消息箱" / "cursors" / "doubao.json").exists(), f"rc={rc_nf} {jnf.get('count')}")
+    rc_nfa, out_nfa = T.run("inbox", ws, "--new", "--task", tid_b, "--allow-other-task", "--json")
+    jnfa = json.loads(out_nfa)
+    check("K24 inbox --new --task --allow-other-task 放行他任务消息并记 audit",
+          rc_nfa == 0 and jnfa.get("count") == 2
+          and any(a.get("event") == "allow_other_task" and a.get("cmd") == "inbox" for a in audits(ws)),
+          f"count={jnfa.get('count')}")
+    rc_na, out_na = T.run("inbox", ws, "--new", "--ack", "--task", tid_b)
+    cd_a = json.loads((ws / "消息箱" / "cursors" / "doubao.json").read_text(encoding="utf-8"))
+    rcpt = [x for x in msgbox.all_msgs(ws, "to_workbuddy") if x.get("type") == "receipt" and x.get("reply_to") == mb["id"]]
+    check("K25 inbox --new --ack --task：回执本任务消息，但游标被更早的他任务未处理消息挡住 → WARNING，rc=0",
+          rc_na == 0 and len(rcpt) == 1 and cd_a.get("offset") == 0 and "WARNING" in out_na and ma["id"] in out_na,
+          f"rc={rc_na} off={cd_a.get('offset')} rcpt={len(rcpt)} out={out_na[-300:]}")
+    T.run("inbox", ws, "--ack")
+    cd_b = json.loads((ws / "消息箱" / "cursors" / "doubao.json").read_text(encoding="utf-8"))
+    check("K26 全量 inbox --ack 处理后游标前进", cd_b.get("offset", 0) > 0, str(cd_b))
+
+    # K27 D7：timeout/interval 非法数字（nan/inf → rc=1 无 Traceback；abc → rc=2 中文）
+    ws = tmp / "ws_k7"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "参数校验", chat="")
+
+    def _run_raw(*args):
+        r = subprocess.run([sys.executable, "-X", "utf8", str(BASE / "dab.py")] + [str(x) for x in args],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+
+    rc_nan, o_nan, e_nan = _run_raw("ask", ws, "--task", tid, "--text", "参数", "--default", "continue", "--timeout", "nan")
+    rc_inf, o_inf, e_inf = _run_raw("inbox", ws, "--watch", "--timeout", "inf", "--interval", "0.1")
+    rc_ivn, o_ivn, e_ivn = _run_raw("inbox", ws, "--watch", "--timeout", "0.2", "--interval", "inf")
+    check("K27 nan/inf：ask --timeout / inbox --watch --timeout / --interval 均 rc=1、中文报错、无 Traceback",
+          rc_nan == 1 and rc_inf == 1 and rc_ivn == 1
+          and all("Traceback" not in (x + y) for x, y in ((o_nan, e_nan), (o_inf, e_inf), (o_ivn, e_ivn)))
+          and "有限数字" in (o_nan + e_nan) and "有限数字" in (o_inf + e_inf) and "有限数字" in (o_ivn + e_ivn),
+          f"{rc_nan} {rc_inf} {rc_ivn} | {o_nan[:80]} | {o_inf[:80]} | {o_ivn[:80]}")
+    rc_abc, o_abc, e_abc = _run_raw("ask", ws, "--task", tid, "--text", "参数", "--default", "continue", "--timeout", "abc")
+    rc_iabc, o_iabc, e_iabc = _run_raw("inbox", ws, "--watch", "--timeout", "abc")
+    rc_vabc, o_vabc, e_vabc = _run_raw("inbox", ws, "--watch", "--interval", "abc")
+    check("K28 非数字参数：argparse rc=2、中文提示「需要数字」、无 Traceback",
+          rc_abc == 2 and rc_iabc == 2 and rc_vabc == 2
+          and all("需要数字" in (o + e) and "Traceback" not in (o + e) for o, e in ((o_abc, e_abc), (o_iabc, e_iabc), (o_vabc, e_vabc))),
+          f"{rc_abc},{rc_iabc},{rc_vabc} | {e_abc[:100]} | {e_iabc[:100]} | {e_vabc[:100]}")
+    rc_neg, o_neg, e_neg = _run_raw("inbox", ws, "--watch", "--timeout", "-1", "--interval", "0.1", "--json")
+    jneg = json.loads(o_neg) if o_neg.strip().startswith("{") else {}
+    check("K29 inbox --watch timeout=-1 夹取 0 → 立刻 rc=2 超时（无 Traceback）",
+          rc_neg == 2 and jneg.get("timeout") is True and "Traceback" not in (o_neg + e_neg), f"rc={rc_neg} {o_neg[:120]} {e_neg[:120]}")
+
+    # K30 D8：坏 to 行 / 坏 JSON 行不穿透，且记 audit
+    ws = tmp / "ws_k8"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "坏行", chat="")
+    p_db = msgbox.file_path(ws, "to_doubao")
+    bad_to = msgbox.make_msg("workbuddy", tid, "note", "错收件人")
+    bad_to["to"] = "workbuddy"
+    with open(p_db, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(bad_to, ensure_ascii=False) + "\n")
+    rc_bn, out_bn = T.run("inbox", ws, "--new", "--json")
+    rc_bu, out_bu = T.run("inbox", ws, "--unread", "--json")
+    rc_bw, out_bw = T.run("inbox", ws, "--watch", "--timeout", "0.4", "--interval", "0.1", "--json")
+    check("K30 坏 to 行：--new / --unread / --watch 都不展示，各记 cross_task_reject(reason=bad_to)，--watch 仍超时 rc=2",
+          rc_bn == 0 and json.loads(out_bn).get("count") == 0
+          and rc_bu == 0 and json.loads(out_bu).get("count") == 0 and rc_bw == 2
+          and any(a.get("event") == "cross_task_reject" and a.get("reason") == "bad_to" and a.get("cmd") == "inbox-new" for a in audits(ws))
+          and any(a.get("event") == "cross_task_reject" and a.get("reason") == "bad_to" and a.get("cmd") == "inbox" for a in audits(ws))
+          and any(a.get("event") == "cross_task_reject" and a.get("reason") == "bad_to" and a.get("cmd") == "inbox-watch" for a in audits(ws)),
+          f"rc={rc_bn},{rc_bu},{rc_bw} n={json.loads(out_bn).get('count')},{json.loads(out_bu).get('count')}")
+    with open(p_db, "a", encoding="utf-8", newline="\n") as f:
+        f.write("{这不是合法JSON\n")
+    pos_bad = p_db.read_bytes().find("{这不是".encode("utf-8"))
+    rc_bl, out_bl = T.run("inbox", ws, "--new", "--json")
+    T.run("inbox", ws, "--new", "--json")
+    bl_audits = [a for a in audits(ws) if a.get("event") == "bad_line" and a.get("offset") == pos_bad]
+    check("K31 坏 JSON 行：--new 不崩、不静默（audit bad_line，同位置只记一次）",
+          rc_bl == 0 and json.loads(out_bl).get("count") == 0 and len(bl_audits) == 1
+          and "to_doubao.jsonl" in str(bl_audits[0].get("msg_id", "")), f"rc={rc_bl} audits={bl_audits}")
+
+    # K32 S1：URGENT 历史累计 vs 待处理
+    ws = tmp / "ws_k9"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "URGENT累计", chat="")
+    rc_blk, _ = T.run("say", ws, "--task", tid, "--type", "blocked", "--text", "紧急阻塞")
+    rc_s1, out_s1 = T.run("inbox", ws, "--summary", "--json")
+    js1 = json.loads(out_s1)
+    T.run("inbox", ws, "--ack", "--json")
+    rc_s2, out_s2 = T.run("inbox", ws, "--summary", "--json")
+    js2 = json.loads(out_s2)
+    rc_b, out_b = T.run("board", ws)
+    rc_bj, out_bj = T.run("board", ws, "--json")
+    jbj = json.loads(out_bj).get("msgbox", {})
+    check("K32 URGENT 保留历史累计，新增 pending_urgent：回执后 urgent=1 不变、pending_urgent 1→0；board 文案/JSON 同步",
+          rc_blk == 0 and rc_s1 == 0 and rc_s2 == 0 and js1["summary"]["urgent"] == 1 and js1["summary"]["pending_urgent"] == 1
+          and js2["summary"]["urgent"] == 1 and js2["summary"]["pending_urgent"] == 0
+          and "URGENT 累计 1（待处理 0）" in out_b and rc_b == 0
+          and rc_bj == 0 and jbj.get("urgent") == 1 and jbj.get("pending_urgent") == 0,
+          f"summary1={js1.get('summary')} summary2={js2.get('summary')} board={out_b[-260:]}")
+    jnb = msgbox.digest(tmp / "no_box_ws")
+    check("K33 无消息箱 digest 也含 pending_urgent=0", jnb.get("box") is False and jnb.get("pending_urgent") == 0, str(jnb))
+
+    # K34 S2：notify close 轻量校验
+    ws = tmp / "ws_k10"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "关闭校验", chat="")
+    tid2, _, _, _ = send_task(ws, tmp, "关闭校验二", chat="")
+    rc1, out1 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "无问句可关")
+    last_rej = [a for a in audits(ws) if a.get("event") == "notify_reject"]
+    check("K34 notify close 无打开 ask：rc=1 + audit notify_reject(no_open_ask)",
+          rc1 == 1 and "被拒绝" in out1 and last_rej and last_rej[-1].get("reason") == "no_open_ask", f"{rc1} {out1[:140]} {last_rej[-1:]}")
+    a1 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "ask", "待关闭一", default="continue"))["msg"]
+    rc2, out2 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "关闭一", "--reply-to", a1["id"])
+    rc3, out3 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "重复关闭", "--reply-to", a1["id"])
+    n_close = len([x for x in msgbox.all_msgs(ws, "to_workbuddy") if x.get("type") == "close" and x.get("reply_to") == a1["id"]])
+    check("K35 notify close 已存在 ask：首次 rc=0；重复 close rc=1(already_closed) 且不写第二条",
+          rc2 == 0 and rc3 == 1 and n_close == 1
+          and any(a.get("event") == "notify_reject" and a.get("reason") == "already_closed" for a in audits(ws)),
+          f"{rc2} {rc3} n={n_close}")
+    rc4, out4 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "不存在", "--reply-to", "NO-SUCH-ID")
+    n1 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "note", "不是 ask"))["msg"]
+    rc5, out5 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "关 note", "--reply-to", n1["id"])
+    a_other = msgbox.append(ws, msgbox.make_msg("workbuddy", tid2, "ask", "他任务的问句", default="continue"))["msg"]
+    rc6, out6 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "跨任务", "--reply-to", a_other["id"])
+    rejs = [a.get("reason") for a in audits(ws) if a.get("event") == "notify_reject"]
+    check("K36 notify close 拒绝三类：reply_to 不存在 / 不是 ask / 跨任务（均 rc=1 + audit）",
+          rc4 == 1 and rc5 == 1 and rc6 == 1
+          and "reply_to_not_found" in rejs and "reply_to_not_ask" in rejs and "cross_task" in rejs,
+          f"{rc4},{rc5},{rc6} reasons={rejs}")
+    a3 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "ask", "自动选最新一", default="continue"))["msg"]
+    a4 = msgbox.append(ws, msgbox.make_msg("workbuddy", tid, "ask", "自动选最新二", default="continue"))["msg"]
+    rc7, out7 = T.run("notify", ws, "--task", tid, "--type", "close", "--text", "自动关最新")
+    closes = [x for x in msgbox.all_msgs(ws, "to_workbuddy") if x.get("type") == "close" and x.get("task") == tid]
+    check("K37 close 省略 --reply-to：自动挂该任务最新未关闭 ask，不误关更早的打开 ask",
+          rc7 == 0 and closes and closes[-1].get("reply_to") == a4["id"]
+          and not any(x.get("type") == "close" and x.get("reply_to") == a3["id"] for x in msgbox.all_msgs(ws, "to_workbuddy")),
+          f"rc={rc7} last={closes[-1].get('reply_to') if closes else None} want={a4['id']}")
+
+    # K38 S5：options 保序去重；default 不在 options 仅 WARNING 不拒绝
+    ws = tmp / "ws_k11"
+    T.run("init", ws)
+    tid, _, _, _ = send_task(ws, tmp, "选项校验", chat="")
+    rc_o, o_o, e_o = _run_raw("ask", ws, "--task", tid, "--text", "选哪项", "--options", "A|B|A|B",
+                              "--default", "C", "--timeout", "0.2")
+    asks = [x for x in msgbox.all_msgs(ws, "to_doubao") if x.get("type") == "ask"]
+    try:
+        jo = json.loads(o_o)
+    except Exception:  # noqa: BLE001
+        jo = {}
+    check("K38 ask options 保序去重（A|B|A|B→[A,B]）；default 不在 options 仅 stderr WARNING，仍 rc=0 按默认继续",
+          rc_o == 0 and jo.get("used_default") is True and jo.get("answer_text") == "C"
+          and asks and asks[-1].get("options") == ["A", "B"] and asks[-1].get("default") == "C"
+          and "WARNING" in e_o and "不在 --options" in e_o, f"rc={rc_o} jo={jo} opts={asks[-1].get('options') if asks else None} err={e_o[:200]}")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="dab_v61_"))
     try:
@@ -873,6 +1247,7 @@ def main():
         test_h_cursor_rotate(tmp)
         test_i_hooks_board_wait_escort(tmp)
         test_j_version_docs_ps1(tmp)
+        test_k_v611_fixes(tmp)
     finally:
         try:
             shutil.rmtree(tmp, ignore_errors=True)

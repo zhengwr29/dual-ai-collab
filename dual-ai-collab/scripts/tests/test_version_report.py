@@ -49,8 +49,8 @@ def run_cap(fn, *args, **kw):
 
 def main():
     print("A. 版本单一来源 + --version")
-    check("A1 version.py：__version__=6.1.0 / WB_TESTED=5.14.3 / WB_MIN=5.14.2",
-          version.__version__ == "6.1.0" and version.WB_TESTED == "5.14.3"
+    check("A1 version.py：__version__=6.1.1 / WB_TESTED=5.14.3 / WB_MIN=5.14.2",
+          version.__version__ == "6.1.1" and version.WB_TESTED == "5.14.3"
           and version.WB_MIN == "5.14.2", f"{version.__version__} {version.WB_TESTED} {version.WB_MIN}")
     check("A2 VERSION_LINE 一致",
           version.VERSION_LINE == f"dual-ai-collab v{version.__version__} (WorkBuddy {version.WB_TESTED} tested, >={version.WB_MIN})",
