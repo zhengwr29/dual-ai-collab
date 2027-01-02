@@ -67,7 +67,7 @@ def main():
         bridge.send_text = lambda a, txt: (sentA1.append(txt), (True, "打桩已发送"))[1]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcA1 = dab.cmd_escort(argparse.Namespace(ws=str(wsA1), tid=tidA1, timeout=1.0, interval=0.05,
+            rcA1 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsA1), tid=tidA1, timeout=1.0, interval=0.05,
                                                      max_nudges=2, stuck_sec=0, auto_stop=False))
         outA1 = buf.getvalue()
         T.check("A1 只发了 1 条【退回待返工】，没有误发【催办】",
@@ -99,7 +99,7 @@ def main():
         bridge.send_text = send_a2
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcA2 = dab.cmd_escort(argparse.Namespace(ws=str(wsA2), tid=tidA2, timeout=1.0, interval=0.05,
+            rcA2 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsA2), tid=tidA2, timeout=1.0, interval=0.05,
                                                      max_nudges=2, stuck_sec=0, auto_stop=False))
         outA2 = buf.getvalue()
         T.check("A2 退回后对方真回新卡片（DONE 未重写）→ 仍正常发【催办】（1 条，不重复）",
@@ -175,7 +175,7 @@ def main():
         T.write_bad_outputs(wsE, tidE)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcE = dab.cmd_wait(argparse.Namespace(ws=str(wsE), tid=tidE, timeout=3, interval=1, auto=True))
+            rcE = dab.cmd_wait(argparse.Namespace(chat="测试会话", ws=str(wsE), tid=tidE, timeout=3, interval=1, auto=True))
         T.check("E wait --auto 验收不过 → rc=1（不再固定 0）", rcE == 1, str(rcE))
         wsE2 = tmp / "ws_e2"
         T.run("init", wsE2)
@@ -183,7 +183,7 @@ def main():
         T.write_good_outputs(wsE2, tidE2)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcE2 = dab.cmd_wait(argparse.Namespace(ws=str(wsE2), tid=tidE2, timeout=3, interval=1, auto=True))
+            rcE2 = dab.cmd_wait(argparse.Namespace(chat="测试会话", ws=str(wsE2), tid=tidE2, timeout=3, interval=1, auto=True))
         stE2 = json.loads((wsE2 / "state.json").read_text(encoding="utf-8"))
         T.check("E wait --auto 验收通过 → rc=0 且已归档", rcE2 == 0 and stE2["tasks"][tidE2]["status"] == "collected", str(rcE2))
 
@@ -210,13 +210,13 @@ def main():
         bridge.send_text = lambda a, txt: (callF.__setitem__("send", callF["send"] + 1) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcF = dab.cmd_push(argparse.Namespace(ws=str(wsF), tid=tidF, live=False, force=False))
+            rcF = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsF), tid=tidF, live=False, force=False))
         outF = buf.getvalue()
         T.check("F 干跑遇通道不可用：rc=2、没有调 ensure_agent、提示干跑不自动拉起",
                 rcF == 2 and callF["ensure"] == 0 and callF["send"] == 0 and "干跑不自动拉起" in outF, outF[-300:])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcF2 = dab.cmd_push(argparse.Namespace(ws=str(wsF), tid=tidF, live=True, force=False))
+            rcF2 = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsF), tid=tidF, live=True, force=False))
         T.check("F --live 通道不可用才拉起（ensure=1 并发出去 1 条）",
                 rcF2 == 0 and callF["ensure"] == 1 and callF["send"] == 1, str(callF) + f" rc={rcF2}")
 
@@ -244,7 +244,7 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcG = dab.cmd_run(argparse.Namespace(ws=str(wsG), tasks="", timeout=5, interval=0.05, max_nudges=1,
+                rcG = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsG), tasks="", timeout=5, interval=0.05, max_nudges=1,
                                                      stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                      log=str(tmp / "run_g.log")))
         finally:
@@ -319,13 +319,13 @@ def main():
         sha2 = hashlib.sha256(arch2.read_bytes()).hexdigest()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN2a = dab.cmd_wait(argparse.Namespace(ws=str(wsN2), tid=tidN2, timeout=2, interval=0.1, auto=True))
+            rcN2a = dab.cmd_wait(argparse.Namespace(chat="测试会话", ws=str(wsN2), tid=tidN2, timeout=2, interval=0.1, auto=True))
         outN2a = buf.getvalue()
         T.check("N-2 已归档任务 wait --auto 直接 rc=0（打印已归档，不重跑 verify/collect）",
                 rcN2a == 0 and "已归档" in outN2a and hashlib.sha256(arch2.read_bytes()).hexdigest() == sha2, outN2a[-300:])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN2b = dab.cmd_collect(argparse.Namespace(ws=str(wsN2), tid=tidN2))
+            rcN2b = dab.cmd_collect(argparse.Namespace(chat="测试会话", ws=str(wsN2), tid=tidN2))
         outN2b = buf.getvalue()
         T.check("N-2 再次 collect 幂等：rc=0、提示无需重复归档、归档字节不变",
                 rcN2b == 0 and "无需重复归档" in outN2b and hashlib.sha256(arch2.read_bytes()).hexdigest() == sha2, outN2b[-300:])
@@ -333,7 +333,7 @@ def main():
         done_path(wsN2, tidN2).unlink()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN2c = dab.cmd_wait(argparse.Namespace(ws=str(wsN2), tid=tidN2, timeout=2, interval=0.1, auto=True))
+            rcN2c = dab.cmd_wait(argparse.Namespace(chat="测试会话", ws=str(wsN2), tid=tidN2, timeout=2, interval=0.1, auto=True))
         outN2c = buf.getvalue()
         T.check("N-2 outbox/DONE 都删了再 wait --auto：仍 rc=0 不抛 FileNotFoundError，归档不变",
                 rcN2c == 0 and "Traceback" not in outN2c and "FileNotFoundError" not in outN2c
@@ -355,7 +355,7 @@ def main():
         bridge.get_state = boom_state
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN3 = dab.cmd_escort(argparse.Namespace(ws=str(wsN3), tid=tidN3, timeout=1.0, interval=0.05,
+            rcN3 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsN3), tid=tidN3, timeout=1.0, interval=0.05,
                                                      max_nudges=1, stuck_sec=0, auto_stop=False))
         outN3 = buf.getvalue()
         stN3 = json.loads((wsN3 / "state.json").read_text(encoding="utf-8"))
@@ -368,7 +368,7 @@ def main():
         tidN3b, _, _ = T.new_task(wsN3b, tmp, "N3未完成")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN3b = dab.cmd_escort(argparse.Namespace(ws=str(wsN3b), tid=tidN3b, timeout=1.0, interval=0.05,
+            rcN3b = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsN3b), tid=tidN3b, timeout=1.0, interval=0.05,
                                                       max_nudges=1, stuck_sec=0, auto_stop=False))
         T.check("N-3 任务才派发（没有可验收的 DONE）get_state 抛错 → escort rc=2 不归档",
                 rcN3b == 2, str(rcN3b))
@@ -396,7 +396,7 @@ def main():
         bridge.send_text = send_n4
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN4 = dab.cmd_escort(argparse.Namespace(ws=str(wsN4), tid=tidN4, timeout=1.2, interval=0.05,
+            rcN4 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsN4), tid=tidN4, timeout=1.2, interval=0.05,
                                                      max_nudges=1, stuck_sec=0, auto_stop=False))
         outN4 = buf.getvalue()
         T.check("N-4 入口 busy 同卡片 id，完成后判为新回复并发 1 条【催办】、随后等到超时 rc=2",
@@ -414,7 +414,7 @@ def main():
         bridge.send_text = lambda a, txt: (callN5.__setitem__("send", callN5["send"] + 1) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcN5 = dab.cmd_push(argparse.Namespace(ws=str(wsN5), tid=tidN5, live=False, force=False))
+            rcN5 = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsN5), tid=tidN5, live=False, force=False))
         outN5 = buf.getvalue()
         T.check("N-5 干跑通道就绪：rc=0、[干跑] 未真的发送（send=0、ensure=0）",
                 rcN5 == 0 and callN5["send"] == 0 and callN5["ensure"] == 0 and "[干跑]" in outN5, outN5[-300:] + str(rcN5))
@@ -434,7 +434,7 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcN6 = dab.cmd_run(argparse.Namespace(ws=str(wsN6), tasks="", timeout=5, interval=0.05, max_nudges=1,
+                rcN6 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsN6), tasks="", timeout=5, interval=0.05, max_nudges=1,
                                                       stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                       log=str(tmp / "run_n6.log")))
         finally:
@@ -551,7 +551,7 @@ def main():
 
         def ensure_v7(a):
             # 模拟“自动拉起通道耗时几十秒”期间用户 abort
-            dab.cmd_abort(argparse.Namespace(ws=str(wsV7), tid=tidV7, reason="拉通道期间用户作废"))
+            dab.cmd_abort(argparse.Namespace(chat="测试会话", ws=str(wsV7), tid=tidV7, reason="拉通道期间用户作废"))
             flag7["ok"] = True
             return True, "打桩拉起（期间被作废）"
 
@@ -562,7 +562,7 @@ def main():
         bridge.send_text = lambda a, txt: (send7.append(txt) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcV7 = dab.cmd_push(argparse.Namespace(ws=str(wsV7), tid=tidV7, live=True, force=False))
+            rcV7 = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsV7), tid=tidV7, live=True, force=False))
         outV7 = buf.getvalue()
         stV7b = json.loads((wsV7 / "state.json").read_text(encoding="utf-8"))
         hist7 = [h["event"] for h in stV7b["tasks"][tidV7]["history"]]
@@ -608,7 +608,7 @@ def main():
         bridge.send_text = lambda a, txt: (sentV8.append(txt) or (True, "打桩"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcV8e = dab.cmd_escort(argparse.Namespace(ws=str(wsV8), tid=tidV8, timeout=1.0, interval=0.05,
+            rcV8e = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsV8), tid=tidV8, timeout=1.0, interval=0.05,
                                                       max_nudges=2, stuck_sec=0, auto_stop=False))
         T.check("G-9 escort 遇 blocked 入口：rc=5 且不发送任何消息", rcV8e == 5 and sentV8 == [], str(rcV8e) + str(sentV8))
         T.write_good_outputs(wsV8, tidV8, notes="补齐后重写")
@@ -624,9 +624,9 @@ def main():
         # ---- J-3：run 默认跳过 blocked + queue_state.json + --resume + 忙等降噪
         def fake_escort_ok(a):
             T.write_good_outputs(Path(a.ws), a.tid)
-            v = dab.cmd_verify(argparse.Namespace(ws=a.ws, tid=a.tid))
+            v = dab.cmd_verify(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             if v == 0:
-                dab.cmd_collect(argparse.Namespace(ws=a.ws, tid=a.tid))
+                dab.cmd_collect(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             return v
 
         real_escort3 = dab.cmd_escort
@@ -644,7 +644,7 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcV9 = dab.cmd_run(argparse.Namespace(ws=str(wsV9), tasks="", timeout=5, interval=0.02, max_nudges=1,
+                rcV9 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsV9), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                       stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                       log=str(tmp / "run_v9.log")))
         finally:
@@ -678,14 +678,14 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcV10a = dab.cmd_run(argparse.Namespace(ws=str(wsV10), tasks=f"{tid10a},{tid10b}", timeout=5, interval=0.02,
+                rcV10a = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsV10), tasks=f"{tid10a},{tid10b}", timeout=5, interval=0.02,
                                                         max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                         log=str(tmp / "run_v10.log")))
             qs10a = json.loads((wsV10 / "logs" / "queue_state.json").read_text(encoding="utf-8"))
             flag10["go"] = True
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rcV10b = dab.cmd_run(argparse.Namespace(ws=str(wsV10), tasks="", resume=True, timeout=5, interval=0.02,
+                rcV10b = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsV10), tasks="", resume=True, timeout=5, interval=0.02,
                                                         max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                         log=str(tmp / "run_v10.log")))
         finally:
@@ -711,7 +711,7 @@ def main():
         bridge.send_text = lambda a, txt: (True, "不应发送")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcV11 = dab.cmd_run(argparse.Namespace(ws=str(wsV11), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcV11 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsV11), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                    stuck_sec=0, auto_stop=False, newchat=True, idle_wait=1,
                                                    log=str(tmp / "run_v11.log")))
         outV11 = buf.getvalue()
@@ -738,7 +738,7 @@ def main():
         try:
             dab._task_reports = reports_m3
             with contextlib.redirect_stdout(buf):
-                rcW1 = dab.cmd_verify(argparse.Namespace(ws=str(wsW1), tid=tidW1))
+                rcW1 = dab.cmd_verify(argparse.Namespace(chat="测试会话", ws=str(wsW1), tid=tidW1))
         finally:
             dab._task_reports = real_reports
         outW1 = buf.getvalue()
@@ -775,7 +775,7 @@ def main():
         try:
             dab.cmd_collect = collect_boom
             with contextlib.redirect_stdout(buf):
-                rcW3 = dab.cmd_wait(argparse.Namespace(ws=str(wsW3), tid=tidW3, timeout=1, interval=0.1, auto=True))
+                rcW3 = dab.cmd_wait(argparse.Namespace(chat="测试会话", ws=str(wsW3), tid=tidW3, timeout=1, interval=0.1, auto=True))
         finally:
             dab.cmd_collect = real_collect
         outW3 = buf.getvalue()
@@ -796,14 +796,14 @@ def main():
         bridge.send_text = lambda a, txt: (sendW4.append(txt) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcW4 = dab.cmd_push(argparse.Namespace(ws=str(wsW4), tid=tidW4, live=True, force=False))
+            rcW4 = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsW4), tid=tidW4, live=True, force=False))
         outW4 = buf.getvalue()
         T.check("J-4 查对方忙闲失败 → 默认拒发 rc=8、send=0、提示无法确认忙闲/已拒发",
                 rcW4 == 8 and sendW4 == [] and "无法确认对方忙闲" in outW4 and "已拒发" in outW4,
                 f"rc={rcW4} send={len(sendW4)} {outW4[-200:]}")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcW4f = dab.cmd_push(argparse.Namespace(ws=str(wsW4), tid=tidW4, live=True, force=True))
+            rcW4f = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(wsW4), tid=tidW4, live=True, force=True))
         T.check("J-4 --force 仍可硬发（不查忙闲，rc=0、send=1）", rcW4f == 0 and len(sendW4) == 1, f"rc={rcW4f} send={len(sendW4)}")
 
         # ---- P-2：blocked 任务重写合格 DONE 后直接 run（不先跑 status）→ 待验收并归档、不重推
@@ -826,9 +826,9 @@ def main():
             return True, "打桩已发送"
 
         def escort_w5_only(a):
-            v = dab.cmd_verify(argparse.Namespace(ws=a.ws, tid=a.tid))
+            v = dab.cmd_verify(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             if v == 0:
-                dab.cmd_collect(argparse.Namespace(ws=a.ws, tid=a.tid))
+                dab.cmd_collect(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             return v
 
         bridge.check = lambda a: {"ok": True, "detail": "打桩"}
@@ -839,7 +839,7 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcW5 = dab.cmd_run(argparse.Namespace(ws=str(wsW5), tasks="", timeout=5, interval=0.02, max_nudges=1,
+                rcW5 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsW5), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                       stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                       log=str(tmp / "run_w5.log")))
         finally:
@@ -864,7 +864,7 @@ def main():
              "paused_at": "", "pause_reason": ""}, ensure_ascii=False), encoding="utf-8")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcW6 = dab.cmd_run(argparse.Namespace(ws=str(wsW6), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcW6 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsW6), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                   stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                   log=str(tmp / "run_w6.log")))
         outW6 = buf.getvalue()
@@ -875,7 +875,7 @@ def main():
                 and bool(qsW6.get("pause_reason")), f"rc={rcW6} qs={qsW6} out={outW6[-200:]}")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcW6r = dab.cmd_run(argparse.Namespace(ws=str(wsW6), tasks="", resume=True, timeout=5, interval=0.02,
+            rcW6r = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsW6), tasks="", resume=True, timeout=5, interval=0.02,
                                                    max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_w6.log")))
         outW6r = buf.getvalue()
@@ -896,9 +896,9 @@ def main():
             "for _ in range(30):\n"
             "    try:\n"
             "        with contextlib.redirect_stdout(io.StringIO()):\n"
-            f"            rc = dab.cmd_verify(dab.argparse.Namespace(ws=r'{str(wsX1)}', tid='{tidX1}'))\n"
+            f"            rc = dab.cmd_verify(dab.argparse.Namespace(chat='测试会话', ws=r'{str(wsX1)}', tid='{tidX1}'))\n"
             "            if rc == 0:\n"
-            f"                dab.cmd_collect(dab.argparse.Namespace(ws=r'{str(wsX1)}', tid='{tidX1}'))\n"
+            f"                dab.cmd_collect(dab.argparse.Namespace(chat='测试会话', ws=r'{str(wsX1)}', tid='{tidX1}'))\n"
             "    except dab.DabError:\n"
             "        pass\n"
         )
@@ -909,7 +909,7 @@ def main():
             "for _ in range(30):\n"
             "    try:\n"
             "        with contextlib.redirect_stdout(io.StringIO()):\n"
-            f"            dab.cmd_abort(dab.argparse.Namespace(ws=r'{str(wsX1)}', tid='{tidX1}', reason='并发压测'))\n"
+            f"            dab.cmd_abort(dab.argparse.Namespace(chat='测试会话', ws=r'{str(wsX1)}', tid='{tidX1}', reason='并发压测'))\n"
             "    except dab.DabError:\n"
             "        pass\n"
             "    try:\n"
@@ -964,7 +964,7 @@ def main():
         (wsX2 / "logs" / "run.lock").write_text(json.dumps({"pid": os.getpid(), "started_at": dab.iso()}), encoding="utf-8")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcX2a = dab.cmd_run(argparse.Namespace(ws=str(wsX2), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcX2a = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX2), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                    stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_x2.log")))
         outX2a = buf.getvalue()
@@ -974,7 +974,7 @@ def main():
         (wsX2 / "logs" / "run.lock").write_text(json.dumps({"pid": 999999999, "started_at": dab.iso()}), encoding="utf-8")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcX2b = dab.cmd_run(argparse.Namespace(ws=str(wsX2), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcX2b = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX2), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                    stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_x2.log")))
         outX2b = buf.getvalue()
@@ -1003,9 +1003,9 @@ def main():
             cntX3["esc"] += 1
             if cntX3["esc"] == 2:
                 raise KeyboardInterrupt
-            v = dab.cmd_verify(argparse.Namespace(ws=a.ws, tid=a.tid))
+            v = dab.cmd_verify(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             if v == 0:
-                dab.cmd_collect(argparse.Namespace(ws=a.ws, tid=a.tid))
+                dab.cmd_collect(argparse.Namespace(chat="测试会话", ws=a.ws, tid=a.tid))
             return v
 
         bridge.check = lambda a: {"ok": True, "detail": "打桩"}
@@ -1015,7 +1015,7 @@ def main():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rcX3 = dab.cmd_run(argparse.Namespace(ws=str(wsX3), tasks="", timeout=5, interval=0.02, max_nudges=1,
+                rcX3 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX3), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                      stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                      log=str(tmp / "run_x3.log")))
         finally:
@@ -1030,7 +1030,7 @@ def main():
                 f"rc={rcX3} qs={qsX3} out={outX3[-300:]}")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcX3r = dab.cmd_run(argparse.Namespace(ws=str(wsX3), tasks="", resume=True, timeout=5, interval=0.02,
+            rcX3r = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX3), tasks="", resume=True, timeout=5, interval=0.02,
                                                    max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_x3.log")))
         outX3r = buf.getvalue()
@@ -1064,7 +1064,7 @@ def main():
         bridge.send_text = send_x4
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcX4 = dab.cmd_run(argparse.Namespace(ws=str(wsX4), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcX4 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX4), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                   stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                   log=str(tmp / "run_x4.log")))
         outX4 = buf.getvalue()
@@ -1076,7 +1076,7 @@ def main():
         # P-2r2：--resume 遇 skipped_returned → 重新检查；DONE 未重写仍 rc=2 等返工（不发消息）；重写 DONE 后 rc=0 归档
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcY1a = dab.cmd_run(argparse.Namespace(ws=str(wsX4), tasks="", resume=True, timeout=5, interval=0.02,
+            rcY1a = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX4), tasks="", resume=True, timeout=5, interval=0.02,
                                                    max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_x4.log")))
         outY1a = buf.getvalue()
@@ -1086,7 +1086,7 @@ def main():
         T.write_good_outputs(wsX4, tidX4, notes="返工后重写 DONE")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcY1b = dab.cmd_run(argparse.Namespace(ws=str(wsX4), tasks="", resume=True, timeout=5, interval=0.02,
+            rcY1b = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX4), tasks="", resume=True, timeout=5, interval=0.02,
                                                    max_nudges=1, stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_x4.log")))
         outY1b = buf.getvalue()
@@ -1110,7 +1110,7 @@ def main():
         bridge.get_state = get_boom_x5
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcX5 = dab.cmd_run(argparse.Namespace(ws=str(wsX5), tasks="", timeout=5, interval=0.05, max_nudges=1,
+            rcX5 = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsX5), tasks="", timeout=5, interval=0.05, max_nudges=1,
                                                   stuck_sec=0, auto_stop=False, newchat=True, idle_wait=1,
                                                   log=str(tmp / "run_x5.log")))
         outX5 = buf.getvalue()
@@ -1151,7 +1151,7 @@ def main():
             dab.shutil.copy2 = copy_boom
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    dab.cmd_collect(argparse.Namespace(ws=str(wsX7), tid=tidX7))
+                    dab.cmd_collect(argparse.Namespace(chat="测试会话", ws=str(wsX7), tid=tidX7))
             except dab.DabError as e:
                 errX7 = str(e)
         finally:
@@ -1174,7 +1174,7 @@ def main():
             "import dab, argparse\n"
             "tag = sys.argv[1]\n"
             "for i in range(15):\n"
-            f"    a = argparse.Namespace(ws=r'{str(wsY2)}', to='workbuddy', title=f'并发{{tag}}-{{i:02d}}', brief=r'{str(brief_y2)}', out="
+            f"    a = argparse.Namespace(chat='测试会话', ws=r'{str(wsY2)}', to='workbuddy', title=f'并发{{tag}}-{{i:02d}}', brief=r'{str(brief_y2)}', out="
             "f'res_{tag}_{i}.csv', columns='密号,得分', key='密号', min_rows=1, deadline_min=240, priority='普通', note='', live=False)\n"
             "    dab.cmd_send(a)\n"
         )
@@ -1199,7 +1199,7 @@ def main():
         (wsY3 / "logs" / "run.lock").write_text("", encoding="utf-8")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcY3a = dab.cmd_run(argparse.Namespace(ws=str(wsY3), tasks="", timeout=5, interval=0.02, max_nudges=1,
+            rcY3a = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsY3), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                    stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_y3.log")))
         outY3a = buf.getvalue()
@@ -1217,7 +1217,7 @@ def main():
             dab._run_body = body_boom
             try:
                 with contextlib.redirect_stdout(buf):
-                    dab.cmd_run(argparse.Namespace(ws=str(wsY3), tasks="", timeout=5, interval=0.02, max_nudges=1,
+                    dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsY3), tasks="", timeout=5, interval=0.02, max_nudges=1,
                                                    stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5,
                                                    log=str(tmp / "run_y3.log")))
             except RuntimeError as e:

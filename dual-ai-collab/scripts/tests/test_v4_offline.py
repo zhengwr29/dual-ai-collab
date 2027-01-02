@@ -113,7 +113,7 @@ def main():
         write_bad_outputs(wsA, tidA)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc_v = dab.cmd_verify(argparse.Namespace(ws=str(wsA), tid=tidA))
+            rc_v = dab.cmd_verify(argparse.Namespace(chat="测试会话", ws=str(wsA), tid=tidA))
         stA = json.loads((wsA / "state.json").read_text(encoding="utf-8"))
         sig0 = stA["tasks"][tidA].get("returned_done_sig", "")
         check("verify 不过 → returned 且记下 DONE 指纹", rc_v == 1 and stA["tasks"][tidA]["status"] == "returned" and len(sig0) > 10, str(sig0))
@@ -149,7 +149,7 @@ def main():
         bridge.send_text = fake_send_b
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcB = dab.cmd_escort(argparse.Namespace(ws=str(wsB), tid=tidB, timeout=10, interval=0.02,
+            rcB = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsB), tid=tidB, timeout=10, interval=0.02,
                                                     max_nudges=3, stuck_sec=0, auto_stop=False))
         o = buf.getvalue()
         stB = json.loads((wsB / "state.json").read_text(encoding="utf-8"))
@@ -187,7 +187,7 @@ def main():
         bridge.send_text = fake_send_b2
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcB2 = dab.cmd_escort(argparse.Namespace(ws=str(wsB2), tid=tidB2, timeout=10, interval=0.02,
+            rcB2 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsB2), tid=tidB2, timeout=10, interval=0.02,
                                                      max_nudges=3, stuck_sec=0, auto_stop=False))
         o2 = buf.getvalue()
         stB2 = json.loads((wsB2 / "state.json").read_text(encoding="utf-8"))
@@ -206,7 +206,7 @@ def main():
         bridge.send_text = lambda agent, text: (sentC.append(text) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcC = dab.cmd_escort(argparse.Namespace(ws=str(wsC), tid=tidC, timeout=10, interval=0.02,
+            rcC = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsC), tid=tidC, timeout=10, interval=0.02,
                                                     max_nudges=3, stuck_sec=0, auto_stop=False))
         o = buf.getvalue()
         stC = json.loads((wsC / "state.json").read_text(encoding="utf-8"))
@@ -282,7 +282,7 @@ def main():
         bridge.send_text = lambda agent, text: (True, "打桩已发送")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcE = dab.cmd_escort(argparse.Namespace(ws=str(wsE), tid=tidE, timeout=0.7, interval=0.1,
+            rcE = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsE), tid=tidE, timeout=0.7, interval=0.1,
                                                     max_nudges=1, stuck_sec=0, auto_stop=False))
         o = buf.getvalue()
         check("E 新写的进度报告被实时打出来（pct=30 / pct=60）",
@@ -299,7 +299,7 @@ def main():
         bridge.send_text = lambda agent, text: (True, "打桩已发送")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcF1 = dab.cmd_escort(argparse.Namespace(ws=str(wsF), tid=tidF, timeout=0.8, interval=0.05,
+            rcF1 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsF), tid=tidF, timeout=0.8, interval=0.05,
                                                      max_nudges=1, stuck_sec=0.25, auto_stop=False))
         o1 = buf.getvalue()
         check("F1 busy 且卡片长时间不变 → 告警一次（默认不动手）",
@@ -334,7 +334,7 @@ def main():
         bridge.send_text = fake_send_f2
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcF2 = dab.cmd_escort(argparse.Namespace(ws=str(wsF2), tid=tidF2, timeout=10, interval=0.05,
+            rcF2 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(wsF2), tid=tidF2, timeout=10, interval=0.05,
                                                      max_nudges=2, stuck_sec=0.25, auto_stop=True))
         o2 = buf.getvalue()
         stF2 = json.loads((wsF2 / "state.json").read_text(encoding="utf-8"))
@@ -401,7 +401,7 @@ def main():
         logH = tmp / "run_h.log"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcH = dab.cmd_run(argparse.Namespace(ws=str(wsH), tasks="", timeout=15, interval=0.02, max_nudges=2,
+            rcH = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsH), tasks="", timeout=15, interval=0.02, max_nudges=2,
                                                  stuck_sec=0, auto_stop=False, newchat=True, idle_wait=5, log=str(logH)))
         oH = buf.getvalue()
         stH = json.loads((wsH / "state.json").read_text(encoding="utf-8"))
@@ -429,7 +429,7 @@ def main():
         logI = tmp / "run_i.log"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rcI = dab.cmd_run(argparse.Namespace(ws=str(wsI), tasks=f"{tidI1},{tidI2}", timeout=10, interval=0.02,
+            rcI = dab.cmd_run(argparse.Namespace(chat="测试会话", ws=str(wsI), tasks=f"{tidI1},{tidI2}", timeout=10, interval=0.02,
                                                  max_nudges=2, stuck_sec=0, auto_stop=False, newchat=True,
                                                  idle_wait=5, log=str(logI)))
         oI = buf.getvalue()

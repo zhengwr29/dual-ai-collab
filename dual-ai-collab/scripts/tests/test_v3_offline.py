@@ -144,22 +144,22 @@ def main():
         rc, out = run("init", ws)  # 已存在，忽略
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc_busy = dab.cmd_push(argparse.Namespace(ws=str(ws), tid=tid, live=True, force=False))
+            rc_busy = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(ws), tid=tid, live=True, force=False))
         o = buf.getvalue()
         check("busy 时 push --live 拒发 rc=3 且没调用发送", rc_busy == 3 and sent == [] and "没有发出" in o, o)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc_dry = dab.cmd_push(argparse.Namespace(ws=str(ws), tid=tid, live=False, force=False))
+            rc_dry = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(ws), tid=tid, live=False, force=False))
         check("干跑（无 --live）rc=0 不发送", rc_dry == 0 and sent == [], buf.getvalue())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc_force = dab.cmd_push(argparse.Namespace(ws=str(ws), tid=tid, live=True, force=True))
+            rc_force = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(ws), tid=tid, live=True, force=True))
         check("--force 时 busy 也硬发 rc=0 且发出 1 条", rc_force == 0 and len(sent) == 1 and tid in sent[0][1], buf.getvalue())
         bridge.get_state = lambda agent: wb_state("x", title="已完成 3s", text="空闲", busy=False)
         sent.clear()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc_free = dab.cmd_push(argparse.Namespace(ws=str(ws), tid=tid, live=True, force=False))
+            rc_free = dab.cmd_push(argparse.Namespace(chat="测试会话", ws=str(ws), tid=tid, live=True, force=False))
         check("对方空闲时 push --live 正常发出 rc=0", rc_free == 0 and len(sent) == 1, buf.getvalue())
 
         # ------------------------------------------------------------------ D. escort
@@ -193,7 +193,7 @@ def main():
         bridge.send_text = fake_send
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc1 = dab.cmd_escort(argparse.Namespace(ws=str(ws1), tid=tid1, timeout=20, interval=0.05, max_nudges=2))
+            rc1 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(ws1), tid=tid1, timeout=20, interval=0.05, max_nudges=2))
         o = buf.getvalue()
         check("D1 escort 返回 0", rc1 == 0, o)
         check("D1 识别到新回复「好的」并发出 1 条催办",
@@ -225,7 +225,7 @@ def main():
         bridge.send_text = lambda agent, text: (sent2.append(text) or (True, "打桩已发送"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc2 = dab.cmd_escort(argparse.Namespace(ws=str(ws2), tid=tid2, timeout=30, interval=0.01, max_nudges=2))
+            rc2 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(ws2), tid=tid2, timeout=30, interval=0.01, max_nudges=2))
         o = buf.getvalue()
         check("D2 催办 2 次后仍无 DONE → rc=4 且只发了 2 条催办",
               rc2 == 4 and len(sent2) == 2 and all("【催办】" in s for s in sent2) and "催办次数已用完" in o, o + f" rc={rc2} n={len(sent2)}")
@@ -247,13 +247,13 @@ def main():
         rc_a, out_a = run("abort", ws4, tid4, "--reason", "测试作废")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc4 = dab.cmd_escort(argparse.Namespace(ws=str(ws4), tid=tid4, timeout=5, interval=0.01, max_nudges=1))
+            rc4 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(ws4), tid=tid4, timeout=5, interval=0.01, max_nudges=1))
         check("D4 作废任务 escort 直接返回 0", rc_a == 0 and rc4 == 0 and "已作废" in buf.getvalue(), out_a + buf.getvalue())
 
         # D5 已是 collected → rc=0
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc5 = dab.cmd_escort(argparse.Namespace(ws=str(ws1), tid=tid1, timeout=5, interval=0.01, max_nudges=1))
+            rc5 = dab.cmd_escort(argparse.Namespace(chat="测试会话", ws=str(ws1), tid=tid1, timeout=5, interval=0.01, max_nudges=1))
         check("D5 已归档任务再 escort 直接返回 0", rc5 == 0 and "已是" in buf.getvalue(), buf.getvalue())
     finally:
         for k, v in orig_bridge.items():
